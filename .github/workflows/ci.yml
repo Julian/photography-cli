@@ -19,13 +19,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  list:
-    name: List nox sessions
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     permissions:
       contents: read  # checkout
-    outputs:
-      noxenvs: ${{ steps.noxenvs-matrix.outputs.noxenvs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -34,39 +32,8 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
           enable-cache: false
-      - id: noxenvs-matrix
-        # The tests run separately (on each OS) below.
-        run: |
-          echo >>$GITHUB_OUTPUT noxenvs=$(
-            uvx nox --list-sessions --json | jq -c '[.[].session | select(. != "tests")]'
-          )
-
-  ci:
-    name: Run nox session
-    needs: list
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read  # checkout
-
-    strategy:
-      fail-fast: false
-      matrix:
-        noxenv: ${{ fromJson(needs.list.outputs.noxenvs) }}
-        posargs: [""]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
-        with:
-          enable-cache: false
-      - name: Run nox
-        env:
-          NOXENV: ${{ matrix.noxenv }}
-          POSARGS: ${{ matrix.posargs }}
-        run: uvx nox -s "$NOXENV" -- $POSARGS
+      - name: Lint
+        run: uvx --from rust-just just lint
 
   tests:
     name: Test on ${{ matrix.os }}
@@ -88,9 +55,7 @@ jobs:
         with:
           enable-cache: false
       - name: Run the tests
-        run: uvx nox -s tests
-      - name: Run the Rust unit tests
-        run: cargo test --locked
+        run: uvx --from rust-just just test
 
   msrv:
     name: Check the minimum supported Rust version
@@ -147,7 +112,7 @@ jobs:
 
   wheels:
     name: Build a wheel for ${{ matrix.target }}
-    needs: [ci, tests, version]
+    needs: [lint, tests, version]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read  # checkout
@@ -207,7 +172,7 @@ jobs:
 
   sdist:
     name: Build the sdist
-    needs: [ci, tests, version]
+    needs: [lint, tests, version]
     runs-on: ubuntu-latest
     permissions:
       contents: read  # checkout

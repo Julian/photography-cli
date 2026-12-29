@@ -88,13 +88,14 @@ Moves across filesystems are done by copying, verifying the copy against a fresh
 Development
 -----------
 
-The test suite (in ``tests/``) is written in Python, and treats the CLI as a black box, building real (tiny) JPEG, DNG and MP4 files to run it on.
-Run it (along with linters and the Rust unit tests) with ``nox``, or directly with::
+Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all)::
 
-    $ uv run pytest
+    $ just test     # run the tests
+    $ just lint     # rustfmt and clippy
+    $ just build    # build (and check) the PyPI distributions
 
-which tests the binary installed into the virtualenv.
-Set ``PHOTOGRAPHY_BIN`` to test some other binary (e.g. ``target/debug/photography`` after a ``cargo build``).
+Besides unit tests, ``tests/`` contains black box tests of the CLI, which build real (tiny) JPEG, DNG and MP4 files to run it on.
+The test of moving files across filesystems needs a second filesystem, which it finds at ``/dev/shm`` on Linux; elsewhere, set ``PHOTOGRAPHY_TEST_OTHER_FS`` to a directory on one (e.g. a RAM disk).
 
 To release, bump the version in ``Cargo.toml`` (versions look like ``YEAR.MONTH.N``, with no leading zeros), run ``cargo check`` so ``Cargo.lock`` is updated too, commit both, and push a matching ``v<version>`` tag.
 CI checks the tag matches, builds wheels for Linux, macOS and Windows, and publishes them to PyPI.
