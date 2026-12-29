@@ -76,7 +76,7 @@ Photos and videos
     Pixel file names and modification times are in UTC, so (for example) a Pixel photo taken at 10pm in New York is filed under the next day.
     EXIF dates with an ``OffsetTimeOriginal`` are local (and those without one are treated as UTC).
 
-Files with numeric or UUID names
+Files with names starting with a digit, or UUID names
     are quarantined into ``keep/``, since their metadata is often unreliable.
 
 Anything else

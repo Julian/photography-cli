@@ -110,6 +110,22 @@ fn cull_refuses_if_anything_is_confusing() {
 }
 
 #[test]
+fn cull_does_not_trash_raw_missing_data_pair() {
+    let workspace = Workspace::new();
+    let cover = format!("{PXL}.RAW-01.MP.COVER.jpg");
+    let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
+    photo()
+        .gps(40.7, -74.0)
+        .jpeg(workspace.new_media().join(&cover));
+    photo().dng(workspace.new_media().join(&original));
+    let before = workspace.state();
+
+    workspace.cull(Success);
+
+    assert_eq!(workspace.state(), before);
+}
+
+#[test]
 fn raw_finds_the_raw() {
     let workspace = Workspace::new();
     let jpeg = photo().jpeg(
@@ -188,6 +204,30 @@ fn raw_multiple_raws() {
 
     assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("more than one"));
+}
+
+#[test]
+fn raw_dotfile_jpeg_does_not_match_other_dotfile_raws() {
+    let workspace = Workspace::new();
+    let jpeg = photo().jpeg(workspace.new_media().join(".foo.jpg"));
+    photo().dng(workspace.new_media().join(".bar.dng"));
+
+    let output = workspace.run(Failure, [Path::new("raw"), &jpeg]);
+
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("No RAW found"));
+}
+
+#[test]
+fn raw_directory_refuses() {
+    let workspace = Workspace::new();
+    let dir = workspace.new_media().join(format!("{PXL}.jpg"));
+    std::fs::create_dir(&dir).unwrap();
+
+    let output = workspace.run(Failure, [Path::new("raw"), &dir]);
+
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("not a file"));
 }
 
 #[test]

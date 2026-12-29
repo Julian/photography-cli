@@ -3,9 +3,10 @@
 //! Nothing in here moves anything -- it's always safe to plan.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{
@@ -176,7 +177,7 @@ pub struct Planned {
 }
 
 /// Join a file name onto a directory, without introducing a leading `./`.
-pub fn join(directory: &Path, name: impl AsRef<Path>) -> PathBuf {
+fn join(directory: &Path, name: impl AsRef<Path>) -> PathBuf {
     if directory.as_os_str().is_empty() || directory == Path::new(".") {
         name.as_ref().to_path_buf()
     } else {
@@ -197,20 +198,26 @@ fn suffix_in(name: &str, suffixes: &[&str]) -> bool {
     suffixes.contains(&suffix.to_lowercase().as_str())
 }
 
-/// A cache of directory listings (of files), as we look at siblings a lot.
+fn is_known_media_suffix(suffix_lower: &str) -> bool {
+    JPEG_SUFFIXES.contains(&suffix_lower)
+        || RAW_SUFFIXES.contains(&suffix_lower)
+        || VIDEO_SUFFIXES.contains(&suffix_lower)
+}
+
+/// A cache of directory listings (of regular files), as we look at siblings a lot.
 #[derive(Debug, Default)]
 pub struct Siblings {
     cache: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl Siblings {
-    pub fn of(&mut self, directory: &Path) -> io::Result<&[PathBuf]> {
+    fn of(&mut self, directory: &Path) -> io::Result<&[PathBuf]> {
         if !self.cache.contains_key(directory) {
             let mut files = Vec::new();
             for entry in fs::read_dir(openable(directory))? {
-                let path = join(directory, entry?.file_name());
-                if path.is_file() {
-                    files.push(path);
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.push(join(directory, entry.file_name()));
                 }
             }
             files.sort();
@@ -237,6 +244,27 @@ impl Siblings {
             .cloned()
             .collect())
     }
+
+    /// Look up a sibling file by name, returning its exact on-disk path (so
+    /// case-insensitive filesystem matches still match the key in `decisions`).
+    fn find_named(&mut self, path: &Path, expected: &str) -> Result<Option<PathBuf>, Problem> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let listing = self
+            .of(parent)
+            .map_err(|error| Problem::new(path, error.to_string()))?;
+        let exact = OsStr::new(expected);
+        if let Some(found) = listing.iter().find(|each| each.file_name() == Some(exact)) {
+            return Ok(Some(found.clone()));
+        }
+        let candidate = join(parent, expected);
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            return Ok(listing
+                .iter()
+                .find(|each| same_file::is_same_file(each, &candidate).unwrap_or(false))
+                .cloned());
+        }
+        Ok(None)
+    }
 }
 
 /// Find the RAW file for this (JPEG) image.
@@ -249,6 +277,9 @@ pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, 
         ));
     }
     let superstem = name.split('.').next().unwrap_or_default();
+    if superstem.is_empty() {
+        return Ok(None);
+    }
     let raws = siblings.raws_matching(path, |each| each.split('.').next() == Some(superstem))?;
     match raws.as_slice() {
         [] => Ok(None),
@@ -276,12 +307,7 @@ impl Decider {
     ///
     /// Nothing happens from calling this -- it just decides what we *will*
     /// want to do with the file.
-    pub fn decide(
-        &self,
-        path: &Path,
-        root: &Path,
-        siblings: &mut Siblings,
-    ) -> Result<Effect, Problem> {
+    fn decide(&self, path: &Path, root: &Path, siblings: &mut Siblings) -> Result<Effect, Problem> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             return Err(Problem::new(path, "This file name isn't valid UTF-8."));
         };
@@ -291,11 +317,21 @@ impl Decider {
         }
 
         let (stem, suffix) = split_suffix(name);
-        if let Some(effect) = decide_pixel_duplicate(path, name, stem, suffix, siblings)? {
+        let suffix_lower = suffix.to_lowercase();
+        if !is_known_media_suffix(&suffix_lower) {
+            return Err(Problem::new(
+                path,
+                format!("We haven't yet handled '{suffix_lower}' files."),
+            ));
+        }
+
+        if let Some(effect) =
+            decide_pixel_duplicate(path, name, stem, suffix, &suffix_lower, siblings)?
+        {
             return Ok(effect);
         }
 
-        self.decide_media(path, stem, &suffix.to_lowercase(), siblings)
+        self.decide_media(path, stem, &suffix_lower, siblings)
     }
 
     fn decide_media(
@@ -316,13 +352,9 @@ impl Decider {
                 return compare_raw_pair(path, &raw);
             }
             photo_datetime(&exif::read(path).map_err(unreadable)?)
-        } else if RAW_SUFFIXES.contains(&suffix_lower) {
-            photo_datetime(&exif::read(path).map_err(unreadable)?)
         } else {
-            return Err(Problem::new(
-                path,
-                format!("We haven't yet handled '{suffix_lower}' files."),
-            ));
+            debug_assert!(RAW_SUFFIXES.contains(&suffix_lower));
+            photo_datetime(&exif::read(path).map_err(unreadable)?)
         };
 
         let mtime = fs::metadata(path)
@@ -393,7 +425,7 @@ impl Decider {
 
     /// Parse a datetime out of the `PXL_`-style file name's date/time parts.
     fn datetime_from(&self, ymd: &str, time_and_rest: &str) -> Option<When> {
-        let time = time_and_rest.split('.').next().unwrap_or_default();
+        let time = time_and_rest.split(['.', '_']).next().unwrap_or_default();
         if ymd.len() != 8 || !ymd.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
@@ -483,6 +515,7 @@ fn decide_pixel_duplicate(
     name: &str,
     stem: &str,
     suffix: &str,
+    suffix_lower: &str,
     siblings: &mut Siblings,
 ) -> Result<Option<Effect>, Problem> {
     let parent = path.parent().unwrap_or(Path::new(""));
@@ -493,13 +526,15 @@ fn decide_pixel_duplicate(
         && !tilde.is_empty()
         && tilde.bytes().all(|byte| byte.is_ascii_digit())
     {
-        let original = join(parent, format!("{base}{suffix}"));
-        if original.is_file() {
+        let expected = format!("{base}{suffix}");
+        if let Some(original) = siblings.find_named(path, &expected)? {
             return Ok(Some(Effect::Duplicated { better: original }));
         }
 
         // PXL_FOO.RAW-01.MP.COVER~2.jpg -> PXL_FOO.RAW-02.ORIGINAL.dng
-        if let Some((real_stem, _)) = base.rsplit_once(".RAW-") {
+        if JPEG_SUFFIXES.contains(&suffix_lower)
+            && let Some((real_stem, _)) = base.rsplit_once(".RAW-")
+        {
             let prefix = format!("{real_stem}.RAW-");
             let raws = siblings.raws_matching(path, |each| each.starts_with(&prefix))?;
             if let [raw] = raws.as_slice() {
@@ -516,7 +551,7 @@ fn decide_pixel_duplicate(
                  alongside it. Perhaps we should quarantine these files for manual inspection \
                  to decide if they should be imported as the best we've got, though it would \
                  be good to understand when it's possible for this to happen.",
-                original.display(),
+                join(parent, expected).display(),
             ),
         ));
     }
@@ -524,11 +559,10 @@ fn decide_pixel_duplicate(
     // Similar for other Pixel processed files like long exposure which get
     // named like PXL_20240108_043740102.LONG_EXPOSURE-01.COVER.jpg
     let replaced = name.replace("01.COVER", "02.ORIGINAL");
-    if replaced != name {
-        let original = join(parent, replaced);
-        if original.is_file() {
-            return Ok(Some(Effect::Duplicated { better: original }));
-        }
+    if replaced != name
+        && let Some(original) = siblings.find_named(path, &replaced)?
+    {
+        return Ok(Some(Effect::Duplicated { better: original }));
     }
 
     Ok(None)
@@ -557,16 +591,16 @@ fn compare_raw_pair(jpeg: &Path, raw: &Path) -> Result<Effect, Problem> {
 
 /// A RAW whose JPEG has data the RAW is missing goes along with the JPEG.
 fn propagate_raw_missing_data(decisions: &mut BTreeMap<PathBuf, Effect>) {
-    let pairs: Vec<Effect> = decisions
+    let raws: Vec<PathBuf> = decisions
         .values()
-        .filter(|effect| matches!(effect, Effect::RawMissingData { .. }))
-        .cloned()
+        .filter_map(|effect| match effect {
+            Effect::RawMissingData { raw } => Some(raw.clone()),
+            _ => None,
+        })
         .collect();
-    for effect in pairs {
-        if let Effect::RawMissingData { raw } = &effect
-            && decisions.contains_key(raw)
-        {
-            decisions.insert(raw.clone(), effect);
+    for raw in raws {
+        if let Some(effect) = decisions.get_mut(&raw) {
+            *effect = Effect::RawMissingData { raw };
         }
     }
 }
@@ -646,9 +680,6 @@ fn verify_duplicate_chains(
             }
             better = next.clone();
         }
-        if seen.contains(&better) {
-            cycle = true;
-        }
         let problem = if cycle {
             "is part of a cycle of duplicates"
         } else {
@@ -682,7 +713,10 @@ fn assign_destinations(
     problems: &mut Vec<Problem>,
 ) -> Vec<Planned> {
     let mut planned = Vec::with_capacity(decisions.len());
+    // Be conservative, and consider paths differing only by case or Unicode
+    // normalization to collide, as they do on some filesystems.
     let mut destinations: HashMap<String, PathBuf> = HashMap::new();
+    let mut ancestor_dirs: HashMap<String, PathBuf> = HashMap::new();
     for (path, effect) in decisions {
         let destination = effect.destination(relative_to(&path, new_media), library, quarantine);
         let partial = partial_path(&destination);
@@ -696,12 +730,8 @@ fn assign_destinations(
                 ),
             ));
         }
-        // Be conservative, and consider paths differing only by case or
-        // Unicode normalization to collide, as they do on some filesystems.
-        let other = destinations
-            .entry(collision_key(&destination))
-            .or_insert_with(|| path.clone());
-        if *other != path {
+        let dest_key = collision_key(&destination);
+        if let Some(other) = destinations.get(&dest_key) {
             problems.push(Problem::new(
                 &path,
                 format!(
@@ -710,7 +740,36 @@ fn assign_destinations(
                     destination.display()
                 ),
             ));
+        } else if let Some(other) = ancestor_dirs.get(&dest_key) {
+            problems.push(Problem::new(
+                &path,
+                format!(
+                    "{} needs {} as a directory, so this can't be moved there.",
+                    other.display(),
+                    destination.display()
+                ),
+            ));
         }
+        if let Some(parent) = destination.parent() {
+            for ancestor in parent.ancestors() {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                let key = collision_key(ancestor);
+                if let Some(other) = destinations.get(&key) {
+                    problems.push(Problem::new(
+                        &path,
+                        format!(
+                            "{} would be moved to {}, which this needs as a directory.",
+                            other.display(),
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                ancestor_dirs.entry(key).or_insert_with(|| path.clone());
+            }
+        }
+        destinations.entry(dest_key).or_insert_with(|| path.clone());
         planned.push(Planned {
             source: path,
             effect,
@@ -725,7 +784,7 @@ fn assign_destinations(
     planned
 }
 
-fn move_order(path: &Path) -> (Option<&Path>, bool, &std::ffi::OsStr) {
+fn move_order(path: &Path) -> (Option<&Path>, bool, &OsStr) {
     let name = path.file_name().unwrap_or_default();
     let is_not_apple_double = !name.to_string_lossy().starts_with("._");
     (path.parent(), is_not_apple_double, name)
@@ -735,9 +794,9 @@ fn relative_to<'a>(path: &'a Path, root: &Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
 }
 
-/// Collect all files (i.e. non-directories) below a directory.
+/// Collect all regular files below a directory.
 ///
-/// Symlinks aren't followed (except for the top level directory itself).
+/// Symlinks and special files (FIFOs, sockets, ...) are reported as problems.
 fn walk(directory: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Problem>) {
     let entries = match fs::read_dir(openable(directory)) {
         Ok(entries) => entries,
@@ -769,8 +828,10 @@ fn walk(directory: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Problem>)
                 &path,
                 "This is a symlink, which we won't import (as we'd move the link, not the file).",
             ));
-        } else {
+        } else if kind.is_file() {
             files.push(path);
+        } else {
+            problems.push(Problem::new(&path, "This isn't a regular file."));
         }
     }
 }
@@ -788,16 +849,17 @@ fn photo_datetime(exif: &exif::Exif) -> Option<When> {
 /// When there's no offset, we treat the time as UTC (which is wrong by at most
 /// a day, a discrepancy we tolerate elsewhere).
 fn exif_datetime(value: Option<&str>, offset: Option<&str>) -> Option<When> {
-    let trim = |s: &str| s.trim_matches(|c| c == '\0' || c == ' ').to_owned();
-    let naive = NaiveDateTime::parse_from_str(&trim(value?), "%Y:%m:%d %H:%M:%S").ok()?;
+    fn trim(s: &str) -> &str {
+        s.trim_matches(['\0', ' '])
+    }
+    let naive = NaiveDateTime::parse_from_str(trim(value?), "%Y:%m:%d %H:%M:%S").ok()?;
     let offset = offset
-        .map(trim)
-        .and_then(|offset| parse_offset(&offset))
+        .and_then(|offset| parse_offset(trim(offset)))
         .unwrap_or(FixedOffset::east_opt(0)?);
     naive.and_local_timezone(offset).single()
 }
 
-/// Parse an EXIF `OffsetTime*` value, which look like `+05:00`.
+/// Parse an EXIF `OffsetTime*` value, which looks like `+05:00`.
 fn parse_offset(offset: &str) -> Option<FixedOffset> {
     let bytes = offset.as_bytes();
     if bytes.len() != 6 || bytes[3] != b':' {
@@ -811,7 +873,12 @@ fn parse_offset(offset: &str) -> Option<FixedOffset> {
                 .then(|| total * 10 + i32::from(byte - b'0'))
         })
     };
-    let seconds = digits(1..3)? * 3600 + digits(4..6)? * 60;
+    let hours = digits(1..3)?;
+    let minutes = digits(4..6)?;
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+    let seconds = hours * 3600 + minutes * 60;
     match bytes[0] {
         b'+' => FixedOffset::east_opt(seconds),
         b'-' => FixedOffset::west_opt(seconds),
@@ -837,18 +904,17 @@ fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
     if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
         return Ok(false);
     }
-    let mut left = BufReader::new(File::open(left)?);
-    let mut right = BufReader::new(File::open(right)?);
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
     let mut left_buffer = vec![0u8; 1 << 16];
     let mut right_buffer = vec![0u8; 1 << 16];
     loop {
-        let read = read_full(&mut left, &mut left_buffer)?;
-        if read != read_full(&mut right, &mut right_buffer[..read])?
-            || left_buffer[..read] != right_buffer[..read]
-        {
+        let left_read = read_full(&mut left, &mut left_buffer)?;
+        let right_read = read_full(&mut right, &mut right_buffer)?;
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
             return Ok(false);
         }
-        if read == 0 {
+        if left_read == 0 {
             return Ok(true);
         }
     }
@@ -858,9 +924,11 @@ fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
 fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buffer.len() {
-        match reader.read(&mut buffer[total..])? {
-            0 => break,
-            read => total += read,
+        match reader.read(&mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(total)
@@ -918,13 +986,16 @@ mod tests {
         assert_eq!(exif_datetime(Some("2024-01-08T04:37:40"), None), None);
         assert_eq!(exif_datetime(None, Some("+01:00")), None);
         // Bogus offsets are ignored.
-        assert_eq!(
-            exif_datetime(Some("2024:01:08 04:37:40"), Some("+1:00"))
-                .unwrap()
-                .offset()
-                .local_minus_utc(),
-            0
-        );
+        for bad in ["+1:00", "+01:99", "+25:00", "-24:00", "+00:60"] {
+            assert_eq!(
+                exif_datetime(Some("2024:01:08 04:37:40"), Some(bad))
+                    .unwrap()
+                    .offset()
+                    .local_minus_utc(),
+                0,
+                "{bad:?}",
+            );
+        }
     }
 
     #[test]
@@ -967,6 +1038,14 @@ mod tests {
         );
         assert_eq!(
             decider.datetime_from("20240101", "123456789.RAW_02.ORIGINAL"),
+            Some(
+                Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56)
+                    .unwrap()
+                    .fixed_offset()
+            )
+        );
+        assert_eq!(
+            decider.datetime_from("20240101", "123456_1"),
             Some(
                 Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56)
                     .unwrap()
@@ -1027,6 +1106,70 @@ mod tests {
             decider.if_dates_match("12345", Some(at(2024, 1, 1, 0)), at(2024, 1, 1, 0)),
             Effect::ManualImport { reason: None }
         );
+    }
+
+    #[test]
+    fn duplicate_chain_verification() {
+        let library = Path::new("/lib");
+
+        // Self-loop
+        let mut decisions = BTreeMap::from([(
+            PathBuf::from("a"),
+            Effect::Duplicated {
+                better: PathBuf::from("a"),
+            },
+        )]);
+        let mut problems = Vec::new();
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].description.contains("cycle"));
+
+        // Two-node cycle
+        decisions = BTreeMap::from([
+            (
+                PathBuf::from("a"),
+                Effect::Duplicated {
+                    better: PathBuf::from("b"),
+                },
+            ),
+            (
+                PathBuf::from("b"),
+                Effect::Duplicated {
+                    better: PathBuf::from("a"),
+                },
+            ),
+        ]);
+        problems.clear();
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().all(|p| p.description.contains("cycle")));
+
+        // Better is itself trashed
+        decisions = BTreeMap::from([
+            (
+                PathBuf::from("a"),
+                Effect::Duplicated {
+                    better: PathBuf::from("b"),
+                },
+            ),
+            (PathBuf::from("b"), Effect::ConfirmTrash),
+        ]);
+        problems.clear();
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].description.contains("trashed"));
+
+        // Better is missing from decisions (and not in library)
+        decisions = BTreeMap::from([(
+            PathBuf::from("a"),
+            Effect::Duplicated {
+                better: PathBuf::from("missing"),
+            },
+        )]);
+        problems.clear();
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].description.contains("imported"));
     }
 
     #[test]

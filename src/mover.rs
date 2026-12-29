@@ -7,9 +7,8 @@
 //! delete the source.
 
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set (e.g. on Ctrl-C) to ask in-progress copies to stop.
@@ -25,8 +24,8 @@ pub enum MoveError {
     /// The file was copied to its destination, but we couldn't sync the
     /// directory entries to disk, so the source was kept.
     CopyNotSynced(io::Error),
-    /// The file was copied (or linked) to its destination, but the source
-    /// couldn't be removed, so it now exists in both places.
+    /// The file is now at its destination, but the original couldn't be
+    /// removed, so it exists in both places.
     SourceNotRemoved(io::Error),
 }
 
@@ -168,7 +167,7 @@ fn link_no_clobber_with(
 /// `changed_directories` are directories (innermost first) whose entries
 /// will change, and which therefore need syncing before the source can be
 /// safely deleted.
-pub fn copy_then_delete(
+fn copy_then_delete(
     source: &Path,
     to: &Path,
     changed_directories: &[PathBuf],
@@ -203,28 +202,41 @@ pub fn copy_then_delete(
 
 #[cfg(unix)]
 fn is_unsupported_sync(error: &io::Error) -> bool {
-    // EINVAL, ENOTSUP / EOPNOTSUPP, ENOTTY (macOS: 22, 45, 25; Linux: 22, 95, 25)
     matches!(
         error.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-    ) || matches!(error.raw_os_error(), Some(22 | 25 | 45 | 95))
+    ) || rustix::io::Errno::from_io_error(error).is_some_and(|errno| {
+        errno == rustix::io::Errno::INVAL
+            || errno == rustix::io::Errno::NOTSUP
+            || errno == rustix::io::Errno::OPNOTSUPP
+            || errno == rustix::io::Errno::NOTTY
+    })
+}
+
+/// Sync a file or directory to disk.
+///
+/// On Apple platforms, `File::sync_all` uses `F_FULLFSYNC`, which some
+/// filesystems (FAT, exFAT, SMB, some FUSE mounts) reject; fall back to plain
+/// `fsync(2)` in that case.
+#[cfg(target_vendor = "apple")]
+fn sync_file(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Err(error) if is_unsupported_sync(&error) => {
+            rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(Into::into)
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
 }
 
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    static WARNED: Once = Once::new();
-    let result = File::open(directory).and_then(|file| {
-        // On macOS `sync_all` uses F_FULLFSYNC, which some network / FAT
-        // filesystems reject; fall back to `sync_data` (plain `fsync`).
-        file.sync_all().or_else(|error| {
-            if is_unsupported_sync(&error) {
-                file.sync_data()
-            } else {
-                Err(error)
-            }
-        })
-    });
-    match result {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    match File::open(directory).and_then(|file| sync_file(&file)) {
         Ok(()) => Ok(()),
         Err(error) if is_unsupported_sync(&error) => {
             WARNED.call_once(|| {
@@ -254,17 +266,19 @@ fn read_chunks(
     stop: &AtomicBool,
     mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
+    let mut file = File::open(path)?;
     let mut buffer = vec![0u8; CHUNK];
     let mut total = 0;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
         }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(total);
-        }
+        let read = match file.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         on_chunk(&buffer[..read])?;
         total += read as u64;
     }
@@ -288,9 +302,9 @@ fn copy_verified(
 ) -> io::Result<()> {
     let before = fs::metadata(source)?;
     let written = read_chunks(source, stop, |chunk| destination.write_all(chunk))?;
-    destination.sync_all()?;
     // Preserving times is nice, but not worth failing over (and the
     // permissions of e.g. files on FAT filesystems aren't worth preserving).
+    // Set them before syncing so they're durable too.
     let mut times = FileTimes::new();
     if let Ok(modified) = before.modified() {
         times = times.set_modified(modified);
@@ -299,6 +313,7 @@ fn copy_verified(
         times = times.set_accessed(accessed);
     }
     let _ = destination.set_times(times);
+    sync_file(destination)?;
 
     let corrupt = |why: &str| {
         io::Error::other(format!(
@@ -495,17 +510,18 @@ mod tests {
         for error in [
             io::Error::from(io::ErrorKind::Unsupported),
             io::Error::from(io::ErrorKind::InvalidInput),
-            io::Error::from_raw_os_error(22), // EINVAL
-            io::Error::from_raw_os_error(25), // ENOTTY
-            io::Error::from_raw_os_error(45), // ENOTSUP (macOS)
-            io::Error::from_raw_os_error(95), // EOPNOTSUPP (Linux)
+            io::Error::from(rustix::io::Errno::INVAL),
+            io::Error::from(rustix::io::Errno::NOTTY),
+            io::Error::from(rustix::io::Errno::NOTSUP),
+            io::Error::from(rustix::io::Errno::OPNOTSUPP),
         ] {
             assert!(is_unsupported_sync(&error), "{error:?}");
         }
         for error in [
             io::Error::from(io::ErrorKind::NotFound),
             io::Error::from(io::ErrorKind::PermissionDenied),
-            io::Error::from_raw_os_error(5), // EIO
+            io::Error::from(rustix::io::Errno::IO),
+            io::Error::from(rustix::io::Errno::DEADLK),
         ] {
             assert!(!is_unsupported_sync(&error), "{error:?}");
         }

@@ -71,6 +71,7 @@ struct Arguments {
 
 fn default_quarantine() -> PathBuf {
     let desktop = std::env::var_os("XDG_DESKTOP_DIR")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join("Desktop")))
         .unwrap_or_else(|| PathBuf::from("Desktop"));
@@ -78,7 +79,12 @@ fn default_quarantine() -> PathBuf {
 }
 
 /// Normalize a path, dropping `.` components (like Python's `pathlib` does).
+///
+/// An empty path stays empty so it isn't silently treated as `.`.
 fn normalized(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     let mut result = PathBuf::new();
     for component in path.components() {
         if component != Component::CurDir {
@@ -91,6 +97,33 @@ fn normalized(path: &Path) -> PathBuf {
     result
 }
 
+/// Resolve a path that may not exist yet by canonicalizing its nearest
+/// existing ancestor and re-attaching the remaining components.
+fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut tail = Vec::new();
+    let mut current = absolute.as_path();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    let mut resolved = current.canonicalize()?;
+    for name in tail.into_iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
 /// Exit with a usage error.
 fn usage_error(message: impl std::fmt::Display) -> ! {
     Cli::command()
@@ -100,9 +133,25 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 
 fn existing_path(path: &Path, what: &str) -> PathBuf {
     let path = normalized(path);
+    if path.as_os_str().is_empty() {
+        usage_error(format!(
+            "Invalid value for '{what}': path must not be empty."
+        ));
+    }
     if !path.exists() {
         usage_error(format!(
             "Invalid value for '{what}': {} does not exist.",
+            path.display()
+        ));
+    }
+    path
+}
+
+fn existing_file(path: &Path, what: &str) -> PathBuf {
+    let path = existing_path(path, what);
+    if !path.is_file() {
+        usage_error(format!(
+            "Invalid value for '{what}': {} is not a file.",
             path.display()
         ));
     }
@@ -137,7 +186,7 @@ fn main() -> ExitCode {
     });
 
     match Cli::parse().command {
-        Command::Raw { jpeg } => raw(&existing_path(&jpeg, "JPEG")),
+        Command::Raw { jpeg } => raw(&existing_file(&jpeg, "JPEG")),
         Command::Import(arguments) => run(&arguments, |_| true),
         Command::Cull(arguments) => run(&arguments, Effect::trashes),
     }
@@ -165,6 +214,9 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
     let library = existing_directory(&arguments.library, "LIBRARY");
     let quarantine = normalized(&arguments.quarantine);
 
+    if quarantine.as_os_str().is_empty() {
+        usage_error("Invalid value for '--quarantine-into': path must not be empty.");
+    }
     if mover::lexists(&quarantine) {
         usage_error(format!(
             "Invalid value for '--quarantine-into': {} already exists!",
@@ -187,6 +239,22 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
                 new_media.display(),
                 library.display(),
             ));
+        }
+        if let Ok(resolved_quarantine) = resolve_path(&quarantine) {
+            if resolved_quarantine.starts_with(&canonical_new) {
+                usage_error(format!(
+                    "Invalid value for '--quarantine-into': {} is inside {}!",
+                    quarantine.display(),
+                    new_media.display(),
+                ));
+            }
+            if resolved_quarantine.starts_with(&canonical_library) {
+                usage_error(format!(
+                    "Invalid value for '--quarantine-into': {} is inside {}!",
+                    quarantine.display(),
+                    library.display(),
+                ));
+            }
         }
     }
 
@@ -222,7 +290,9 @@ fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stdout = io::stdout().lock();
     let mut result = ExitCode::SUCCESS;
-    EXECUTING.store(true, Ordering::SeqCst);
+    if !dry_run {
+        EXECUTING.store(true, Ordering::SeqCst);
+    }
     for each in planned {
         if INTERRUPTED.load(Ordering::SeqCst) {
             result = ExitCode::from(130);
@@ -259,7 +329,7 @@ fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
                 }
                 MoveError::SourceNotRemoved(error) => {
                     eprintln!(
-                        "error: {} was copied to {}, but couldn't then be removed: {error}",
+                        "error: {} is now at {}, but the original couldn't be removed: {error}",
                         each.source.display(),
                         each.destination.display(),
                     );
@@ -309,8 +379,10 @@ mod tests {
 
     #[test]
     fn normalizing() {
+        assert_eq!(normalized(Path::new("")), Path::new(""));
         assert_eq!(normalized(Path::new("./a/./b/")), Path::new("a/b"));
         assert_eq!(normalized(Path::new(".")), Path::new("."));
+        assert_eq!(normalized(Path::new("./.")), Path::new("."));
         assert_eq!(normalized(Path::new("/a//b")), Path::new("/a/b"));
         assert_eq!(normalized(Path::new("../a")), Path::new("../a"));
     }

@@ -43,9 +43,13 @@ pub struct Exif {
 pub fn read(path: &Path) -> io::Result<Exif> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 4];
-    reader
-        .read_exact(&mut magic)
-        .map_err(|_| invalid("file is too short"))?;
+    reader.read_exact(&mut magic).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            invalid("file is too short")
+        } else {
+            error
+        }
+    })?;
     reader.seek(SeekFrom::Start(0))?;
 
     if magic[..2] == [0xFF, 0xD8] {

@@ -652,6 +652,36 @@ fn tilde_copies_are_trashed() {
 }
 
 #[test]
+fn tilde_copy_with_different_case_extension_on_case_insensitive_fs() {
+    let workspace = Workspace::new();
+    photo().jpeg(workspace.new_media().join(format!("{PXL}.JPG")));
+    // Only test the case-insensitive filesystem scenario where PXL.jpg resolves
+    // to PXL.JPG on disk.
+    if !workspace.new_media().join(format!("{PXL}.jpg")).is_file() {
+        return;
+    }
+    photo().jpeg(workspace.new_media().join(format!("{PXL}~2.jpg")));
+    let before = workspace.snapshot();
+
+    workspace.import(Success);
+
+    assert_eq!(
+        workspace.state(),
+        State {
+            new: nothing(),
+            library: moved(
+                &before,
+                &[(&format!("{PXL}.JPG"), &format!("2024/01/01/{PXL}.JPG"))]
+            ),
+            quarantine: moved(
+                &before,
+                &[(&format!("{PXL}~2.jpg"), &format!("trash/{PXL}~2.jpg"))]
+            ),
+        },
+    );
+}
+
+#[test]
 fn tilde_copy_of_a_raw_cover() {
     let workspace = Workspace::new();
     let cover = format!("{PXL}.RAW-01.MP.COVER~2.jpg");
@@ -1317,6 +1347,132 @@ fn apple_double_files_move_before_siblings() {
         ),
     ];
     assert_eq!(stdout(&output).lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn empty_and_all_zero_videos_refuse() {
+    for bytes in [vec![], vec![0u8; 4], vec![0u8; 512]] {
+        let workspace = Workspace::new();
+        let bad = workspace.new_media().join("PXL_20240101_000000000.mp4");
+        fs::write(&bad, &bytes).unwrap();
+        photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
+        assert_refuses(&workspace, "PXL_20240101_000000000.mp4");
+    }
+}
+
+#[test]
+fn empty_path_argument_refuses() {
+    let workspace = Workspace::new();
+    photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
+    let quarantine = workspace.quarantine();
+    let library = workspace.library();
+    let args = [
+        Path::new("import"),
+        Path::new("-Q"),
+        &quarantine,
+        Path::new(""),
+        &library,
+    ];
+    run_in(&workspace.new_media(), Failure, args);
+    assert_eq!(tree(&workspace.library()), nothing());
+}
+
+#[test]
+fn quarantine_inside_new_media_or_library_refuses() {
+    let workspace = Workspace::new();
+    photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
+    let before = workspace.state();
+
+    for bad_q in [
+        workspace.new_media().join("q"),
+        workspace.new_media().join("sub/q"),
+        workspace.library().join("q"),
+        workspace.library().join("2024/q"),
+    ] {
+        let args = [
+            Path::new("import"),
+            Path::new("-Q"),
+            &bad_q,
+            &workspace.new_media(),
+            &workspace.library(),
+        ];
+        let output = workspace.run(Failure, args);
+        assert!(stderr(&output).contains("inside"), "{}", stderr(&output));
+        assert_eq!(workspace.state(), before);
+    }
+}
+
+#[test]
+fn unicode_normalization_collisions_refuse() {
+    let workspace = Workspace::new();
+    // NFC ("é") vs NFD ("e\u{0301}") in two subdirectories.
+    photo().jpeg(
+        workspace
+            .new_media()
+            .join("a")
+            .join(format!("{PXL}_caf\u{00e9}.jpg")),
+    );
+    photo().jpeg(
+        workspace
+            .new_media()
+            .join("b")
+            .join(format!("{PXL}_cafe\u{0301}.jpg")),
+    );
+    assert_refuses(&workspace, "would also be moved");
+}
+
+#[test]
+fn file_vs_directory_destination_collision_refuses() {
+    let workspace = Workspace::new();
+    junk(workspace.new_media().join("..a"));
+    photo().jpeg(workspace.new_media().join(".a/foo.jpg"));
+    assert_refuses(&workspace, "as a directory");
+}
+
+#[test]
+fn tilde_unknown_extension_is_refused_not_trashed() {
+    let workspace = Workspace::new();
+    let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
+    let weird = format!("{PXL}.RAW-01.MP.COVER~2.txt");
+    photo().dng(workspace.new_media().join(&original));
+    junk(workspace.new_media().join(&weird));
+    assert_refuses(&workspace, &weird);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_filename_refuses() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let workspace = Workspace::new();
+    let bad = workspace
+        .new_media()
+        .join(OsStr::from_bytes(b"bad_\xff.jpg"));
+    // macOS APFS rejects non-UTF-8 filenames at creation time; skip if the OS
+    // itself won't let us create one.
+    if fs::write(&bad, b"junk").is_err() {
+        return;
+    }
+    assert_refuses(&workspace, "UTF-8");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_in_new_media_refuses() {
+    let workspace = Workspace::new();
+    let fifo = workspace.new_media().join("pipe.jpg");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = workspace.import(Failure);
+    assert!(
+        stderr(&output).contains("regular file"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(fs::symlink_metadata(&fifo).is_ok());
 }
 
 #[test]
