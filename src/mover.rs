@@ -10,6 +10,7 @@ use std::fmt;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set (e.g. on Ctrl-C) to ask in-progress copies to stop.
@@ -22,6 +23,9 @@ const CHUNK: usize = 1 << 20;
 pub enum MoveError {
     /// The file wasn't moved (and the source is untouched).
     NotMoved(io::Error),
+    /// The file was copied to its destination, but we couldn't sync the
+    /// directory entries to disk, so the source was kept.
+    CopyNotSynced(io::Error),
     /// The file was copied (or linked) to its destination, but the source
     /// couldn't be removed, so it now exists in both places.
     SourceNotRemoved(io::Error),
@@ -31,12 +35,14 @@ impl fmt::Display for MoveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MoveError::NotMoved(error) => write!(f, "{error}"),
-            MoveError::SourceNotRemoved(error) => {
-                write!(
-                    f,
-                    "it was copied, but the original couldn't be removed: {error}"
-                )
-            }
+            MoveError::CopyNotSynced(error) => write!(
+                f,
+                "it was copied, but couldn't be synced to disk (the original was kept): {error}"
+            ),
+            MoveError::SourceNotRemoved(error) => write!(
+                f,
+                "it was copied, but the original couldn't be removed: {error}"
+            ),
         }
     }
 }
@@ -76,24 +82,52 @@ fn openable(path: &Path) -> &Path {
     }
 }
 
-/// Move a file, refusing to overwrite anything, even across filesystems.
-pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
-    let parent = to.parent().unwrap_or(Path::new(""));
-    // The directories whose entries we'll change, which need syncing.
-    let mut changed_directories: Vec<PathBuf> = Vec::new();
+/// The directories (innermost first) whose entries will change when creating
+/// `parent` and placing a file inside it, stopping at the first pre-existing
+/// directory.
+fn directories_to_sync(parent: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
     for ancestor in parent.ancestors() {
-        changed_directories.push(openable(ancestor).to_path_buf());
+        directories.push(openable(ancestor).to_path_buf());
         if ancestor.as_os_str().is_empty() || ancestor.is_dir() {
             break;
         }
     }
+    directories
+}
+
+/// How [`link_no_clobber`] put `to` in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    /// `to` was hard-linked to `from` (`from` still exists).
+    Linked,
+    /// `from` was renamed to `to` (`from` is already gone).
+    Renamed,
+}
+
+/// Move a file, refusing to overwrite anything, even across filesystems.
+pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
+    let parent = to.parent().unwrap_or(Path::new(""));
+    let changed_directories = directories_to_sync(parent);
     fs::create_dir_all(openable(parent))?;
 
     if lexists(to) {
         return Err(already_exists(to).into());
     }
     match link_no_clobber(source, to) {
-        Ok(()) => fs::remove_file(source).map_err(MoveError::SourceNotRemoved),
+        Ok(LinkKind::Renamed) => Ok(()),
+        Ok(LinkKind::Linked) => match fs::remove_file(source) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // `source` still holds the data, so roll back the link to
+                // avoid leaving a hard-linked pair behind.
+                if fs::remove_file(to).is_ok() {
+                    Err(MoveError::NotMoved(error))
+                } else {
+                    Err(MoveError::SourceNotRemoved(error))
+                }
+            }
+        },
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             copy_then_delete(source, to, &changed_directories, &INTERRUPTED)
         }
@@ -105,10 +139,17 @@ pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
 ///
 /// Uses a hard link where possible (which is atomic), otherwise falling
 /// back to a rename (after checking `to` doesn't exist, which isn't).
-/// On success with a hard link, `from` still exists.
-fn link_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::hard_link(from, to) {
-        Ok(()) => Ok(()),
+fn link_no_clobber(from: &Path, to: &Path) -> io::Result<LinkKind> {
+    link_no_clobber_with(from, to, |a, b| fs::hard_link(a, b))
+}
+
+fn link_no_clobber_with(
+    from: &Path,
+    to: &Path,
+    hard_link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<LinkKind> {
+    match hard_link(from, to) {
+        Ok(()) => Ok(LinkKind::Linked),
         Err(error)
             if matches!(
                 error.kind(),
@@ -124,7 +165,8 @@ fn link_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
             if lexists(to) {
                 return Err(already_exists(to));
             }
-            fs::rename(from, to)
+            fs::rename(from, to)?;
+            Ok(LinkKind::Renamed)
         }
     }
 }
@@ -145,32 +187,65 @@ pub fn copy_then_delete(
         .write(true)
         .create_new(true)
         .open(&partial)?;
-    let result = copy_verified(source, &mut destination, &partial, stop);
+    let copied = copy_verified(source, &mut destination, &partial, stop);
     drop(destination);
-    let result = result.and_then(|()| {
-        link_no_clobber(&partial, to)?;
-        if lexists(&partial) {
-            // We hard linked. Leave the partial behind if this fails, as it's
-            // a harmless second link to the (complete) copy.
+    let linked = copied.and_then(|()| link_no_clobber(&partial, to));
+    let link_kind = match linked {
+        Ok(kind) => kind,
+        Err(error) => {
             let _ = fs::remove_file(&partial);
+            return Err(MoveError::NotMoved(error));
         }
-        for directory in changed_directories {
-            sync_directory(directory)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        // The partial is ours (we created it), and if we got as far as
-        // linking it into place, `to` still refers to the copy.
+    };
+    if link_kind == LinkKind::Linked {
+        // Leave the partial behind if removing it fails, as it's a harmless
+        // second link to the (complete) copy.
         let _ = fs::remove_file(&partial);
-        return Err(error.into());
+    }
+    // `to` is now in place with the complete, verified copy. Any error from
+    // here on leaves both copies intact.
+    for directory in changed_directories {
+        sync_directory(directory).map_err(MoveError::CopyNotSynced)?;
     }
     fs::remove_file(source).map_err(MoveError::SourceNotRemoved)
 }
 
 #[cfg(unix)]
+fn is_unsupported_sync(error: &io::Error) -> bool {
+    // EINVAL, ENOTSUP / EOPNOTSUPP, ENOTTY (macOS: 22, 45, 25; Linux: 22, 95, 25)
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) || matches!(error.raw_os_error(), Some(22 | 25 | 45 | 95))
+}
+
+#[cfg(unix)]
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()
+    static WARNED: Once = Once::new();
+    let result = File::open(directory).and_then(|file| {
+        // On macOS `sync_all` uses F_FULLFSYNC, which some network / FAT
+        // filesystems reject; fall back to `sync_data` (plain `fsync`).
+        file.sync_all().or_else(|error| {
+            if is_unsupported_sync(&error) {
+                file.sync_data()
+            } else {
+                Err(error)
+            }
+        })
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_unsupported_sync(&error) => {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "warning: Couldn't sync directory {} ({error}); continuing without directory sync.",
+                    directory.display(),
+                );
+            });
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(unix))]
@@ -279,6 +354,26 @@ mod tests {
     }
 
     #[test]
+    fn directories_to_sync_stops_at_first_existing_ancestor() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("lib");
+        fs::create_dir(&existing).unwrap();
+
+        let target = existing.join("2024/01/01");
+        assert_eq!(
+            directories_to_sync(&target),
+            vec![
+                existing.join("2024/01/01"),
+                existing.join("2024/01"),
+                existing.join("2024"),
+                existing.clone(),
+            ],
+        );
+        assert_eq!(directories_to_sync(&existing), vec![existing]);
+        assert_eq!(directories_to_sync(Path::new("")), vec![PathBuf::from(".")]);
+    }
+
+    #[test]
     fn copy_then_delete_moves_contents_and_mtime() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jpg");
@@ -380,10 +475,30 @@ mod tests {
 
         let result = copy_then_delete(&source, &to, &[], &AtomicBool::new(true));
 
-        assert!(matches!(result, Err(MoveError::NotMoved(_))));
+        let Err(MoveError::NotMoved(error)) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(!lexists(&to));
         assert!(!lexists(&partial_path(&to)));
         assert_eq!(fs::read(&source).unwrap(), b"abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_failure_after_copy_keeps_source_and_reports_copy_not_synced() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        let to = directory.path().join("to.jpg");
+        fs::write(&source, b"abc").unwrap();
+
+        let missing_dir = directory.path().join("does-not-exist");
+        let result = copy_then_delete(&source, &to, &[missing_dir], &AtomicBool::new(false));
+
+        assert!(matches!(result, Err(MoveError::CopyNotSynced(_))));
+        assert_eq!(fs::read(&source).unwrap(), b"abc");
+        assert_eq!(fs::read(&to).unwrap(), b"abc");
+        assert!(!lexists(&partial_path(&to)));
     }
 
     #[test]
@@ -428,6 +543,37 @@ mod tests {
         let error = link_no_clobber(&from, &to).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+    }
+
+    #[test]
+    fn link_no_clobber_falls_back_to_rename_when_links_unsupported() {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("from");
+        let to = directory.path().join("to");
+        fs::write(&from, b"new").unwrap();
+
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let kind = link_no_clobber_with(&from, &to, unsupported).unwrap();
+
+        assert_eq!(kind, LinkKind::Renamed);
+        assert!(!lexists(&from));
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn link_no_clobber_fallback_still_refuses_existing() {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("from");
+        let to = directory.path().join("to");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let error = link_no_clobber_with(&from, &to, unsupported).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&from).unwrap(), b"new");
         assert_eq!(fs::read(&to).unwrap(), b"old");
     }
 }

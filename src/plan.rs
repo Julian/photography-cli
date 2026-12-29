@@ -550,7 +550,9 @@ impl Decider {
                 problems.push(Problem::new(
                     path,
                     format!(
-                        "This is the very same file as {} (which is already in the library).",
+                        "This is the very same file as {} (which is already in the library, \
+                         e.g. from a hard link or an interrupted move). Check that the copy in \
+                         the library is intact before deleting this one.",
                         existing.display()
                     ),
                 ));

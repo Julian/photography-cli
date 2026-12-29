@@ -1252,6 +1252,11 @@ fn other_filesystem(than: &Path) -> Option<std::path::PathBuf> {
 fn imports_across_filesystems() {
     let workspace = Workspace::new();
     let Some(other) = other_filesystem(workspace.root()) else {
+        assert!(
+            !std::env::var("PHOTOGRAPHY_TEST_REQUIRE_OTHER_FS")
+                .is_ok_and(|value| !value.is_empty() && value != "0"),
+            "PHOTOGRAPHY_TEST_REQUIRE_OTHER_FS is set, but no other filesystem was found",
+        );
         eprintln!(
             "skipping: no other filesystem available. \
              Set PHOTOGRAPHY_TEST_OTHER_FS to a directory on one."

@@ -128,7 +128,10 @@ fn main() -> ExitCode {
         if !EXECUTING.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
             std::process::exit(130);
         }
-        eprintln!("Interrupted! Stopping after the current file (interrupt again to quit now).");
+        eprintln!(
+            "Interrupted! Stopping (any copy in progress will be abandoned and left where it was; \
+             interrupt again to quit now)."
+        );
     });
 
     match Cli::parse().command {
@@ -225,18 +228,42 @@ fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
         }
         if !dry_run && let Err(error) = mover::move_file(&each.source, &each.destination) {
             match error {
-                MoveError::NotMoved(error) => eprintln!(
-                    "error: Couldn't move {} to {}: {error}",
-                    each.source.display(),
-                    each.destination.display(),
-                ),
-                MoveError::SourceNotRemoved(error) => eprintln!(
-                    "error: {} was copied to {}, but couldn't then be removed: {error}",
-                    each.source.display(),
-                    each.destination.display(),
-                ),
+                MoveError::NotMoved(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && INTERRUPTED.load(Ordering::SeqCst) =>
+                {
+                    eprintln!(
+                        "Interrupted while copying {}; it was left where it was.",
+                        each.source.display(),
+                    );
+                    result = ExitCode::from(130);
+                }
+                MoveError::NotMoved(error) => {
+                    eprintln!(
+                        "error: Couldn't move {} to {}: {error}",
+                        each.source.display(),
+                        each.destination.display(),
+                    );
+                    result = ExitCode::FAILURE;
+                }
+                MoveError::CopyNotSynced(error) => {
+                    eprintln!(
+                        "error: {} was copied to {}, but couldn't be synced to disk \
+                         (the original was kept): {error}",
+                        each.source.display(),
+                        each.destination.display(),
+                    );
+                    result = ExitCode::FAILURE;
+                }
+                MoveError::SourceNotRemoved(error) => {
+                    eprintln!(
+                        "error: {} was copied to {}, but couldn't then be removed: {error}",
+                        each.source.display(),
+                        each.destination.display(),
+                    );
+                    result = ExitCode::FAILURE;
+                }
             }
-            result = ExitCode::FAILURE;
             break;
         }
         // Keep going even if stdout goes away -- we're halfway through moving.

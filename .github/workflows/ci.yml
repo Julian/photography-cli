@@ -55,6 +55,8 @@ jobs:
         with:
           enable-cache: false
       - name: Run the tests
+        env:
+          PHOTOGRAPHY_TEST_REQUIRE_OTHER_FS: ${{ runner.os == 'Linux' && '1' || '' }}
         run: uvx --from rust-just just test
 
   msrv:
@@ -66,12 +68,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the MSRV
+      - id: msrv
+        name: Install the MSRV
         run: |
           msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
-          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - name: Check
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo "+$MSRV" check --locked --all-targets
 
   cargo-audit:
@@ -112,6 +117,7 @@ jobs:
 
   wheels:
     name: Build a wheel for ${{ matrix.target }}
+    if: github.event_name != 'schedule'
     needs: [lint, tests, version]
     runs-on: ${{ matrix.os }}
     permissions:
@@ -164,7 +170,12 @@ jobs:
         run: |
           uv venv smoke
           uv pip install --python smoke dist/*.whl
-          smoke/bin/photography --version || smoke/Scripts/photography.exe --version
+          bin=smoke/bin/photography
+          [ -x "$bin" ] || bin=smoke/Scripts/photography.exe
+          "$bin" --version
+          tmp=$(mktemp -d)
+          mkdir "$tmp/new" "$tmp/library"
+          "$bin" import --dry-run -Q "$tmp/quarantine" "$tmp/new" "$tmp/library"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
@@ -172,6 +183,7 @@ jobs:
 
   sdist:
     name: Build the sdist
+    if: github.event_name != 'schedule'
     needs: [lint, tests, version]
     runs-on: ubuntu-latest
     permissions:
@@ -193,6 +205,7 @@ jobs:
 
   packaging:
     name: Package and release
+    if: github.event_name != 'schedule'
     needs: [wheels, sdist]
     runs-on: ubuntu-latest
     environment:

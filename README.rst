@@ -36,8 +36,9 @@ Anything the tool isn't sure about is moved into a quarantine directory (``~/Des
 Every file is examined *before* anything is moved.
 If anything at all seems wrong -- an unknown file type, a file that can't be read, a symlink, two files which would land in the same place (even differing only by case), a "duplicate" whose better copy isn't being kept, a leftover partial copy from an interrupted run -- nothing is moved, and the problems are listed.
 
-If moving fails partway (e.g. a disk fills up), or is interrupted with Ctrl-C, it stops after the current file.
-Nothing is lost: every file is where it started or where it was going (or both, if an original couldn't be deleted after being copied), and re-running picks up where it left off (with a new ``--quarantine-into``, if the quarantine directory was created).
+If moving fails partway (e.g. a disk fills up), or is interrupted with Ctrl-C, it stops (abandoning any copy in progress, which is left where it was).
+Nothing is lost: every file is where it started or where it was going (or both, if an original couldn't be deleted or synced after being copied), and re-running picks up where it left off (with a new ``--quarantine-into``, if the quarantine directory was created).
+Interrupting a second time quits immediately, which can leave a harmless ``.partial`` file behind.
 
 ``photography cull`` does the same examination, but only moves the files which are known junk into the trash.
 ``photography raw JPEG`` prints the RAW file corresponding to a JPEG, if there is one.
@@ -88,7 +89,7 @@ Moves across filesystems are done by copying, verifying the copy against a fresh
 Development
 -----------
 
-Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all)::
+Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all; on Windows, ``sh`` such as Git Bash is expected on ``PATH``)::
 
     $ just test     # run the tests
     $ just lint     # rustfmt and clippy

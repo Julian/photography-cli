@@ -217,6 +217,8 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
     // Some (TIFF/EP style) writers put these in IFD0 instead.
     if exif.date_time_original.is_none() {
         exif.date_time_original = tiff.ascii(&ifd0, DATE_TIME_ORIGINAL)?;
+    }
+    if exif.offset_time_original.is_none() {
         exif.offset_time_original = tiff.ascii(&ifd0, OFFSET_TIME_ORIGINAL)?;
     }
     if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
@@ -389,6 +391,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn date_in_ifd0_preserves_exif_ifd_offset() {
+        // IFD0 has DateTimeOriginal + Exif IFD pointer; Exif IFD has only OffsetTimeOriginal.
+        let taken = b"2020:02:02 02:02:02\0";
+        let offset = b"-05:00\0";
+        let mut data = b"II*\0".to_vec();
+        data.extend(8u32.to_le_bytes());
+        // IFD0 at 8: 2 entries -> 2 + 24 + 4 = 30 bytes -> Exif IFD at 38.
+        let exif_offset: u32 = 38;
+        // Exif IFD at 38: 1 entry -> 2 + 12 + 4 = 18 bytes -> strings at 56.
+        let taken_offset: u32 = 56;
+        let offset_offset: u32 = taken_offset + u32::try_from(taken.len()).unwrap();
+        data.extend(2u16.to_le_bytes());
+        data.extend(EXIF_IFD_POINTER.to_le_bytes());
+        data.extend(LONG.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(exif_offset.to_le_bytes());
+        data.extend(DATE_TIME_ORIGINAL.to_le_bytes());
+        data.extend(ASCII.to_le_bytes());
+        data.extend(u32::try_from(taken.len()).unwrap().to_le_bytes());
+        data.extend(taken_offset.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        // Exif IFD
+        data.extend(1u16.to_le_bytes());
+        data.extend(OFFSET_TIME_ORIGINAL.to_le_bytes());
+        data.extend(ASCII.to_le_bytes());
+        data.extend(u32::try_from(offset.len()).unwrap().to_le_bytes());
+        data.extend(offset_offset.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        // Out-of-line strings
+        data.extend(taken);
+        data.extend(offset);
+
+        let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
+        assert_eq!(
+            exif.date_time_original.as_deref(),
+            Some("2020:02:02 02:02:02")
+        );
+        assert_eq!(exif.offset_time_original.as_deref(), Some("-05:00"));
+    }
+
+    #[test]
     fn fuzz_does_not_panic() {
         let big = tiff(true, "2024:01:08 04:37:40", &[1, 2, 3, 4]);
         let little = tiff(false, "2024:01:08 04:37:40", &[1, 2, 3, 4]);
@@ -402,7 +445,9 @@ pub(crate) mod tests {
         for _ in 0..20_000 {
             let _ = parse_tiff(&mut Cursor::new(rng.mutate(&big)));
             let _ = parse_tiff(&mut Cursor::new(rng.mutate(&little)));
-            let _ = jpeg_exif_segment(&mut Cursor::new(rng.mutate(&jpeg)));
+            if let Ok(Some(segment)) = jpeg_exif_segment(&mut Cursor::new(rng.mutate(&jpeg))) {
+                let _ = parse_tiff(&mut Cursor::new(segment));
+            }
         }
     }
 
