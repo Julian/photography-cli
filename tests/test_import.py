@@ -69,8 +69,8 @@ def test_prints_each_move(workspace):
             f"{workspace.library / '2024/01/01' / PXL}.jpg"
         ),
         (
-            f"{workspace.new}/PXL_20240102_000000000.jpg -> "
-            f"{workspace.library}/2024/01/02/PXL_20240102_000000000.jpg"
+            f"{workspace.new / 'PXL_20240102_000000000.jpg'} -> "
+            f"{workspace.library / '2024/01/02/PXL_20240102_000000000.jpg'}"
         ),
     ]
 

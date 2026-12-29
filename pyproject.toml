@@ -1,14 +1,11 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
-build-backend = "hatchling.build"
-
-[tool.hatch.version]
-source = "vcs"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
 [project]
 name = "photography"
-description = "A CLI for managing a photo library."
-requires-python = ">=3.12"
+description = "A CLI for importing to and managing a photography library."
+requires-python = ">=3.10"
 readme = "README.rst"
 license = "MIT"
 license-files = ["COPYING"]
@@ -18,53 +15,40 @@ authors = [
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",
-  "Operating System :: OS Independent",
-  "Programming Language :: Python",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
-  "Programming Language :: Python :: 3.14",
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: Implementation :: CPython",
-  "Programming Language :: Python :: Implementation :: PyPy",
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Rust",
+  "Topic :: Multimedia :: Graphics",
 ]
+# The version comes from Cargo.toml.
 dynamic = ["version"]
-dependencies = [
-  "attrs",
-  "pillow",
-  "rich-click",
-  "rpds.py",
-]
-
-[project.scripts]
-photography = "photography._cli:main"
 
 [project.urls]
 Issues = "https://github.com/Julian/photography-cli/issues/"
 Funding = "https://github.com/sponsors/Julian"
 Source = "https://github.com/Julian/photography-cli"
 
+[tool.maturin]
+# Ship the Rust binary itself (i.e. there's no Python package).
+bindings = "bin"
+
+[tool.uv]
+# Rebuild the binary when the Rust code changes.
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "Cargo.lock" },
+  { file = "src/**/*.rs" },
+]
+
 [dependency-groups]
 dev = [
+  "pillow>=11",  # for building test media
   "pudb>=2025.1",
   "pytest>=8.4.1",
 ]
-
-[tool.coverage.html]
-show_contexts = true
-skip_covered = false
-
-[tool.coverage.run]
-branch = true
-source = ["photography"]
-dynamic_context = "test_function"
-
-[tool.coverage.report]
-exclude_also = [
-  "if TYPE_CHECKING:",
-  "\\s*\\.\\.\\.\\s*",
-]
-show_missing = true
-skip_covered = true
 
 [tool.doc8]
 ignore = [
@@ -72,13 +56,8 @@ ignore = [
   "D001",  # one sentence per line, so max length doesn't make sense
 ]
 
-[tool.pyright]
-reportUnnecessaryTypeIgnoreComment = true
-strict = ["**/*"]
-exclude = [
-  "**/tests/__init__.py",
-  "**/tests/test_*.py",
-]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 79

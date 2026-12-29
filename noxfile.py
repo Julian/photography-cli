@@ -1,13 +1,11 @@
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-import os
 import subprocess
 
 import nox
 
 ROOT = Path(__file__).parent
 PYPROJECT = ROOT / "pyproject.toml"
-PACKAGE = ROOT / "photography"
 TESTS = ROOT / "tests"
 
 PYTHON = "3.13"
@@ -28,7 +26,7 @@ def session(default=True, python=PYTHON, **kwargs):  # noqa: D103
 @session()
 def tests(session):
     """
-    Run the test suite.
+    Run the (black box) test suite against the CLI.
     """
     session.run_install(
         "uv",
@@ -36,29 +34,25 @@ def tests(session):
         f"--python={session.virtualenv.location}",
         env={"UV_PROJECT_ENVIRONMENT": session.virtualenv.location},
     )
+    session.run("pytest", *session.posargs, TESTS)
 
-    if session.posargs and session.posargs[0] == "coverage":
-        if len(session.posargs) > 1 and session.posargs[1] == "github":
-            github = Path(os.environ["GITHUB_STEP_SUMMARY"])
-        else:
-            github = None
 
-        session.install("coverage[toml]")
-        session.run("coverage", "run", "-m", "pytest", TESTS)
-        if github is None:
-            session.run("coverage", "report")
-        else:
-            with github.open("a") as summary:
-                summary.write("### Coverage\n\n")
-                summary.flush()  # without a flush, output seems out of order.
-                session.run(
-                    "coverage",
-                    "report",
-                    "--format=markdown",
-                    stdout=summary,
-                )
-    else:
-        session.run("pytest", *session.posargs, TESTS)
+@session(python=False)
+def rust(session):
+    """
+    Lint and run the Rust unit tests.
+    """
+    session.run("cargo", "fmt", "--check", external=True)
+    session.run(
+        "cargo",
+        "clippy",
+        "--all-targets",
+        "--locked",
+        "--",
+        "--deny=warnings",
+        external=True,
+    )
+    session.run("cargo", "test", "--locked", external=True)
 
 
 @session()

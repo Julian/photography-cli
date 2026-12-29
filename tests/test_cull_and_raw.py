@@ -4,6 +4,8 @@ The ``photography cull`` and ``photography raw`` commands, run as black boxes.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from conftest import tree
 import media
 
@@ -110,7 +112,7 @@ def test_raw_relative_path(workspace):
 
     result = workspace.run("raw", f"new/{PXL}.jpg")
 
-    assert result.stdout == f"new/{PXL}.dng\n"
+    assert result.stdout == f"{Path('new', PXL)}.dng\n"
 
 
 def test_raw_missing(workspace):

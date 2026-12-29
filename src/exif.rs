@@ -1,0 +1,339 @@
+//! Just enough EXIF reading for our purposes.
+//!
+//! We need `DateTimeOriginal` and `OffsetTimeOriginal` from the EXIF sub-IFD,
+//! and to know which GPS tags are present.
+//!
+//! General purpose EXIF crates exist (e.g. `kamadak-exif`), but they read the
+//! whole of TIFF-based files into memory, and DNGs are TIFF-based files which
+//! are often tens of megabytes. We instead seek to exactly what we need.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// TIFF tags we care about.
+const EXIF_IFD_POINTER: u16 = 0x8769;
+const GPS_IFD_POINTER: u16 = 0x8825;
+const DATE_TIME_ORIGINAL: u16 = 0x9003;
+const OFFSET_TIME_ORIGINAL: u16 = 0x9011;
+
+/// TIFF field types we care about.
+const ASCII: u16 = 2;
+const LONG: u16 = 4;
+const IFD: u16 = 13;
+
+/// Refuse to believe IFDs with more entries than this.
+const MAX_ENTRIES: u16 = 4096;
+/// Refuse to believe ASCII values longer than this (for the tags we read).
+const MAX_ASCII: u32 = 1024;
+
+/// The bits of EXIF data we look at.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Exif {
+    pub date_time_original: Option<String>,
+    pub offset_time_original: Option<String>,
+    pub gps_tags: BTreeSet<u16>,
+}
+
+/// Read the EXIF data from a JPEG or TIFF-based (e.g. DNG) file.
+///
+/// Files without EXIF data have empty (default) EXIF data, but files which
+/// don't seem to be JPEGs or TIFFs at all are errors.
+pub fn read(path: &Path) -> io::Result<Exif> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|_| invalid("file is too short"))?;
+    reader.seek(SeekFrom::Start(0))?;
+
+    if magic[..2] == [0xFF, 0xD8] {
+        match jpeg_exif_segment(&mut reader)? {
+            Some(segment) => parse_tiff(&mut Cursor::new(segment)),
+            None => Ok(Exif::default()),
+        }
+    } else if &magic == b"II*\0" || &magic == b"MM\0*" {
+        parse_tiff(&mut reader)
+    } else {
+        Err(invalid("not a JPEG or TIFF-based file"))
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Find the TIFF structure inside a JPEG's EXIF (APP1) segment, if any.
+fn jpeg_exif_segment<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    reader.seek(SeekFrom::Start(2))?; // SOI
+    loop {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte)?;
+        if byte[0] != 0xFF {
+            return Err(invalid("corrupt JPEG (expected a marker)"));
+        }
+        let mut marker = 0xFF;
+        while marker == 0xFF {
+            reader.read_exact(&mut byte)?;
+            marker = byte[0];
+        }
+        match marker {
+            // Start of scan or end of image: no more metadata.
+            0xDA | 0xD9 => return Ok(None),
+            // Standalone markers without a length.
+            0x01 | 0xD0..=0xD7 => {}
+            _ => {
+                let length = read_u16(reader, true)?;
+                let length = length
+                    .checked_sub(2)
+                    .ok_or_else(|| invalid("corrupt JPEG (bad segment length)"))?;
+                if marker == 0xE1 {
+                    let mut segment = vec![0u8; usize::from(length)];
+                    reader.read_exact(&mut segment)?;
+                    if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
+                        return Ok(Some(tiff.to_vec()));
+                    }
+                } else {
+                    reader.seek(SeekFrom::Current(i64::from(length)))?;
+                }
+            }
+        }
+    }
+}
+
+struct Entry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    value: [u8; 4],
+}
+
+struct Tiff<'a, R> {
+    reader: &'a mut R,
+    big_endian: bool,
+}
+
+impl<R: Read + Seek> Tiff<'_, R> {
+    fn u16(&self, bytes: [u8; 2]) -> u16 {
+        if self.big_endian {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        }
+    }
+
+    fn u32(&self, bytes: [u8; 4]) -> u32 {
+        if self.big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    }
+
+    fn ifd(&mut self, offset: u32) -> io::Result<Vec<Entry>> {
+        self.reader.seek(SeekFrom::Start(u64::from(offset)))?;
+        let count = read_u16(self.reader, self.big_endian)?;
+        if count > MAX_ENTRIES {
+            return Err(invalid(format!("implausible IFD with {count} entries")));
+        }
+        let mut raw = vec![0u8; usize::from(count) * 12];
+        self.reader.read_exact(&mut raw)?;
+        Ok(raw
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|chunk| Entry {
+                tag: self.u16([chunk[0], chunk[1]]),
+                kind: self.u16([chunk[2], chunk[3]]),
+                count: self.u32([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                value: [chunk[8], chunk[9], chunk[10], chunk[11]],
+            })
+            .collect())
+    }
+
+    fn pointer(&self, entries: &[Entry], tag: u16) -> Option<u32> {
+        entries
+            .iter()
+            .find(|entry| entry.tag == tag && matches!(entry.kind, LONG | IFD) && entry.count >= 1)
+            .map(|entry| self.u32(entry.value))
+    }
+
+    fn ascii(&mut self, entries: &[Entry], tag: u16) -> io::Result<Option<String>> {
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.tag == tag && entry.kind == ASCII)
+        else {
+            return Ok(None);
+        };
+        if entry.count > MAX_ASCII {
+            return Err(invalid(format!("implausibly long value for tag {tag:#x}")));
+        }
+        let bytes = if entry.count <= 4 {
+            entry.value[..entry.count as usize].to_vec()
+        } else {
+            self.reader
+                .seek(SeekFrom::Start(u64::from(self.u32(entry.value))))?;
+            let mut bytes = vec![0u8; entry.count as usize];
+            self.reader.read_exact(&mut bytes)?;
+            bytes
+        };
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        Ok(Some(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+    }
+}
+
+fn read_u16<R: Read>(reader: &mut R, big_endian: bool) -> io::Result<u16> {
+    let mut bytes = [0u8; 2];
+    reader.read_exact(&mut bytes)?;
+    Ok(if big_endian {
+        u16::from_be_bytes(bytes)
+    } else {
+        u16::from_le_bytes(bytes)
+    })
+}
+
+fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header)?;
+    let big_endian = match &header[..4] {
+        b"II*\0" => false,
+        b"MM\0*" => true,
+        _ => return Err(invalid("corrupt TIFF header")),
+    };
+    let mut tiff = Tiff { reader, big_endian };
+    let ifd0_offset = tiff.u32([header[4], header[5], header[6], header[7]]);
+    let ifd0 = tiff.ifd(ifd0_offset)?;
+
+    let mut exif = Exif::default();
+    if let Some(offset) = tiff.pointer(&ifd0, EXIF_IFD_POINTER) {
+        let entries = tiff.ifd(offset)?;
+        exif.date_time_original = tiff.ascii(&entries, DATE_TIME_ORIGINAL)?;
+        exif.offset_time_original = tiff.ascii(&entries, OFFSET_TIME_ORIGINAL)?;
+    }
+    if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
+        exif.gps_tags = tiff.ifd(offset)?.iter().map(|entry| entry.tag).collect();
+    }
+    Ok(exif)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A little TIFF writer, for building test inputs.
+    fn tiff(big_endian: bool, date: &str, gps: &[u16]) -> Vec<u8> {
+        let u16b = |n: u16| {
+            if big_endian {
+                n.to_be_bytes()
+            } else {
+                n.to_le_bytes()
+            }
+        };
+        let u32b = |n: u32| {
+            if big_endian {
+                n.to_be_bytes()
+            } else {
+                n.to_le_bytes()
+            }
+        };
+        let entry = |out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32| {
+            out.extend(u16b(tag));
+            out.extend(u16b(kind));
+            out.extend(u32b(count));
+            out.extend(u32b(value));
+        };
+
+        let mut out = Vec::new();
+        out.extend(if big_endian { b"MM\0*" } else { b"II*\0" });
+        out.extend(u32b(8));
+        // IFD0 at 8: 2 entries -> 2 + 24 + 4 = 30 bytes, so Exif IFD at 38.
+        let exif_offset = 38;
+        // Exif IFD: 1 entry -> 18 bytes, then the date string, then GPS IFD.
+        let date_offset = exif_offset + 18;
+        let date_len = u32::try_from(date.len()).unwrap() + 1;
+        let gps_offset = date_offset + date_len + (date_len % 2);
+        out.extend(u16b(2));
+        entry(&mut out, EXIF_IFD_POINTER, LONG, 1, exif_offset);
+        entry(&mut out, GPS_IFD_POINTER, LONG, 1, gps_offset);
+        out.extend(u32b(0));
+        out.extend(u16b(1));
+        entry(&mut out, DATE_TIME_ORIGINAL, ASCII, date_len, date_offset);
+        out.extend(u32b(0));
+        out.extend(date.as_bytes());
+        out.push(0);
+        if date_len % 2 == 1 {
+            out.push(0);
+        }
+        out.extend(u16b(u16::try_from(gps.len()).unwrap()));
+        for &tag in gps {
+            entry(&mut out, tag, ASCII, 2, u32::from_le_bytes(*b"N\0\0\0"));
+        }
+        out.extend(u32b(0));
+        out
+    }
+
+    #[test]
+    fn little_endian() {
+        let data = tiff(false, "2024:01:08 04:37:40", &[1, 3]);
+        let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
+        assert_eq!(
+            exif,
+            Exif {
+                date_time_original: Some("2024:01:08 04:37:40".into()),
+                offset_time_original: None,
+                gps_tags: BTreeSet::from([1, 3]),
+            },
+        );
+    }
+
+    #[test]
+    fn big_endian() {
+        let data = tiff(true, "2024:01:08 04:37:40", &[2]);
+        let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
+        assert_eq!(
+            exif.date_time_original.as_deref(),
+            Some("2024:01:08 04:37:40")
+        );
+        assert_eq!(exif.gps_tags, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn jpeg_without_exif() {
+        // SOI, an APP0 segment, then SOS.
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, b'J', b'F', 0xFF, 0xDA];
+        data.extend([0u8; 16]);
+        assert_eq!(jpeg_exif_segment(&mut Cursor::new(data)).unwrap(), None);
+    }
+
+    #[test]
+    fn jpeg_with_exif() {
+        let tiff = tiff(false, "2024:01:08 04:37:40", &[]);
+        let length = u16::try_from(tiff.len() + 8).unwrap();
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        data.extend(length.to_be_bytes());
+        data.extend(b"Exif\0\0");
+        data.extend(&tiff);
+        data.extend([0xFF, 0xDA]);
+        assert_eq!(
+            jpeg_exif_segment(&mut Cursor::new(data)).unwrap(),
+            Some(tiff)
+        );
+    }
+
+    #[test]
+    fn corrupt_jpeg() {
+        let data = vec![0xFF, 0xD8, 0x00, 0x01];
+        assert!(jpeg_exif_segment(&mut Cursor::new(data)).is_err());
+    }
+
+    #[test]
+    fn truncated_tiff() {
+        let mut data = tiff(false, "2024:01:08 04:37:40", &[1]);
+        data.truncate(40);
+        assert!(parse_tiff(&mut Cursor::new(data)).is_err());
+    }
+}

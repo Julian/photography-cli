@@ -1,0 +1,33 @@
+[package]
+name = "photography"
+# N.B. this is the version released to PyPI. Tag releases as v<version>.
+version = "2026.12.29"
+edition = "2024"
+rust-version = "1.88"
+description = "A CLI for importing to and managing a photography library."
+license = "MIT"
+readme = "README.rst"
+repository = "https://github.com/Julian/photography-cli"
+keywords = ["photography", "photos", "self-hosting", "images"]
+categories = ["command-line-utilities", "multimedia::images"]
+exclude = [".github/", "tests/", "noxfile.py", "uv.lock"]
+
+[dependencies]
+blake3 = "1.8"
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+uuid = { version = "1.18", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
