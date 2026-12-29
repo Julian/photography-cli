@@ -392,6 +392,34 @@ def test_dotfiles(workspace):
     }
 
 
+def test_hidden_directories(workspace):
+    """
+    E.g. Android's ``DCIM/.thumbnails``.
+    """
+    media.jpeg(workspace.new / "DCIM" / ".thumbnails" / f"{PXL}.jpg")
+    media.junk(workspace.new / "DCIM" / ".thumbnails" / ".DS_Store")
+    media.jpeg(workspace.new / ".hidden" / "deeper" / "1234.jpg")
+    before = tree(workspace.new)
+
+    workspace.import_()
+
+    assert workspace.state() == {
+        "new": {"DCIM/.thumbnails/": None, ".hidden/deeper/": None},
+        "library": {},
+        "quarantine": {
+            f"confirm/trash/DCIM/thumbnails/{PXL}.jpg": before[
+                f"DCIM/.thumbnails/{PXL}.jpg"
+            ],
+            "confirm/trash/hidden/deeper/1234.jpg": before[
+                ".hidden/deeper/1234.jpg"
+            ],
+            "trash/DCIM/.thumbnails/.DS_Store": before[
+                "DCIM/.thumbnails/.DS_Store"
+            ],
+        },
+    }
+
+
 def test_tilde_copies_are_trashed(workspace):
     media.jpeg(workspace.new / f"{PXL}.jpg")
     media.jpeg(workspace.new / f"{PXL}~2.jpg")

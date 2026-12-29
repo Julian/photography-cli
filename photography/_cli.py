@@ -330,7 +330,11 @@ def plan(
         for file in sorted(files):
             path = directory / file
             try:
-                decisions[path] = decide(path=path, siblings=siblings)
+                decisions[path] = decide(
+                    path=path,
+                    siblings=siblings,
+                    root=new_media,
+                )
             except WTF as error:
                 errors.append(error)
 
@@ -413,7 +417,11 @@ def plan(
     return planned, errors
 
 
-def decide(path: Path, siblings: Callable[[Path], list[Path]]) -> Effect:
+def decide(
+    path: Path,
+    siblings: Callable[[Path], list[Path]],
+    root: Path,
+) -> Effect:
     """
     Decide what we want to do with this file.
 
@@ -445,6 +453,10 @@ def decide(path: Path, siblings: Callable[[Path], list[Path]]) -> Effect:
         return Trash()
 
     if path.name.startswith("."):
+        return ConfirmTrash()
+
+    # Things inside hidden directories (e.g. Android's DCIM/.thumbnails)
+    if any(part.startswith(".") for part in path.relative_to(root).parts):
         return ConfirmTrash()
 
     suffix = path.suffix.lower()
@@ -644,12 +656,11 @@ class ConfirmTrash:
 
     def will_move_to(self, source: Path, library: Path, quarantine: Path):
         """
-        Strip leading `.` to make these easier to review.
+        Strip leading `.` (from all path segments) to make these easier to see.
         """
         return quarantine.joinpath(
             "confirm/trash",
-            source.parent,
-            source.name.lstrip("."),
+            *(part.lstrip(".") or part for part in source.parts),
         )
 
 
