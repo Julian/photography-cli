@@ -77,6 +77,7 @@ class Workspace:
         self,
         *args: object,
         succeed: bool | None = True,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """
         Run the CLI, by default checking it succeeds (False checks failure).
@@ -86,7 +87,7 @@ class Workspace:
             capture_output=True,
             text=True,
             check=False,
-            cwd=self.root,
+            cwd=self.root if cwd is None else cwd,
         )
         if succeed is not None and (result.returncode == 0) != succeed:
             pytest.fail(

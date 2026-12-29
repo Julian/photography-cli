@@ -58,17 +58,35 @@ def rust(session):
 @session()
 def audit(session):
     """
-    Audit Python dependencies for vulnerabilities.
+    Audit Python (i.e. test suite) dependencies for vulnerabilities.
+
+    (Rust dependencies are audited by ``cargo audit`` in CI.)
     """
     session.install("pip-audit")
     with NamedTemporaryFile() as tmpfile:
-        subprocess.run(
-            ["uv", "pip", "freeze"],  # noqa: S607
+        subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "uv",
+                "export",
+                "--frozen",
+                "--no-emit-project",
+                "--no-hashes",
+                "--format=requirements-txt",
+                f"--output-file={tmpfile.name}",
+            ],
             cwd=ROOT,
             check=True,
-            stdout=tmpfile,
+            stdout=subprocess.DEVNULL,
         )
-        session.run("python", "-m", "pip_audit", "-r", tmpfile.name)
+        session.run(
+            "python",
+            "-m",
+            "pip_audit",
+            "--disable-pip",
+            "--no-deps",
+            "-r",
+            tmpfile.name,
+        )
 
 
 @session(tags=["build"])

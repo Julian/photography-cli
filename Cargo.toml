@@ -1,7 +1,8 @@
 [package]
 name = "photography"
 # N.B. this is the version released to PyPI. Tag releases as v<version>.
-version = "2026.12.29"
+#      Versions are YEAR.MONTH.N (with no leading zeros).
+version = "2026.12.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A CLI for importing to and managing a photography library."
@@ -10,12 +11,16 @@ readme = "README.rst"
 repository = "https://github.com/Julian/photography-cli"
 keywords = ["photography", "photos", "self-hosting", "images"]
 categories = ["command-line-utilities", "multimedia::images"]
+publish = false  # it's distributed via PyPI
 exclude = [".github/", "tests/", "noxfile.py", "uv.lock"]
 
 [dependencies]
 blake3 = "1.8"
-chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4.42", default-features = false, features = ["now", "std"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
+ctrlc = "3.4"
+same-file = "1.0"
+unicode-normalization = "0.1.24"
 uuid = { version = "1.18", default-features = false, features = ["std"] }
 
 [dev-dependencies]

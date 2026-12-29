@@ -4,13 +4,14 @@ The ``photography import`` command, run as a black box.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 import os
 import shutil
 import tempfile
 
 from conftest import tree
+from media import UTC
 import media
 import pytest
 
@@ -128,7 +129,7 @@ def test_exif_date_on_dng(workspace):
 
 def test_exif_offset_is_respected(workspace):
     """
-    10pm in New York is the next day in UTC, which is when the mtime says.
+    10pm at UTC-5 is the next day in UTC, which is when the mtime says.
 
     They agree, and we prefer the (local) metadata date to file the photo.
     """
@@ -493,7 +494,7 @@ def test_raw_is_preferred_over_its_jpeg_uppercase(workspace):
 
 def test_raw_lookup_is_by_exact_stem(workspace):
     """
-    IMG_1.jpg has no RAW, even though IMG_10.dng exists.
+    DSC_1.jpg has no RAW, even though DSC_10.dng exists.
     """
     taken = "2024:01:01 12:00:00"
     media.jpeg(workspace.new / "DSC_1.jpg", taken=taken)
@@ -785,3 +786,148 @@ def test_imports_across_filesystems(workspace):
 def test_help(workspace):
     result = workspace.run("import", "--help")
     assert "--dry-run" in result.stdout
+
+
+def test_symlinks_in_new_media_refuse(workspace):
+    elsewhere = media.jpeg(workspace.root / "elsewhere" / f"{PXL}.jpg")
+    (workspace.new / f"{PXL}.jpg").symlink_to(elsewhere)
+    before = workspace.state()
+
+    result = workspace.import_(succeed=False)
+
+    assert "symlink" in result.stderr
+    assert workspace.state() == before
+
+
+def test_symlink_in_library_refuses(workspace):
+    """
+    The real file mustn't be trashed as a "duplicate" of a link to itself.
+    """
+    source = media.jpeg(workspace.new / f"{PXL}.jpg")
+    link = workspace.library / f"2024/01/01/{PXL}.jpg"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(source)
+    before = workspace.state()
+
+    result = workspace.import_(succeed=False)
+
+    assert "symlink" in result.stderr
+    assert workspace.state() == before
+
+
+def test_hard_link_in_library_refuses(workspace):
+    source = media.jpeg(workspace.new / f"{PXL}.jpg")
+    link = workspace.library / f"2024/01/01/{PXL}.jpg"
+    link.parent.mkdir(parents=True)
+    os.link(source, link)
+    before = workspace.state()
+
+    result = workspace.import_(succeed=False)
+
+    assert "same file" in result.stderr
+    assert workspace.state() == before
+
+
+def test_destinations_differing_only_by_case_refuse(workspace):
+    media.jpeg(workspace.new / "a" / f"{PXL}.jpg")
+    media.jpeg(workspace.new / "b" / f"{PXL}.JPG")
+    before = workspace.state()
+
+    result = workspace.import_(succeed=False)
+
+    assert f"{PXL}.JPG" in result.stderr
+    assert workspace.state() == before
+
+
+def test_leftover_partial_copies_refuse(workspace):
+    media.jpeg(workspace.new / f"{PXL}.jpg")
+    media.junk(workspace.library / f"2024/01/01/.{PXL}.jpg.partial")
+    before = workspace.state()
+
+    result = workspace.import_(succeed=False)
+
+    assert "partial" in result.stderr
+    assert workspace.state() == before
+
+
+def test_non_ascii_exif_offset(workspace):
+    media.jpeg(
+        workspace.new / "DSC_0001.jpg",
+        taken="2023:05:06 10:00:00",
+        offset=b"\xff:00",
+        mtime=media.recently(),
+    )
+    before = tree(workspace.new)
+
+    workspace.import_()
+
+    assert workspace.state() == {
+        "new": {},
+        "library": {"2023/05/06/DSC_0001.jpg": before["DSC_0001.jpg"]},
+        "quarantine": {},
+    }
+
+
+def test_failing_midway_loses_nothing(workspace):
+    media.jpeg(workspace.new / "PXL_20230101_000000000.jpg")
+    media.jpeg(workspace.new / f"{PXL}.jpg")
+    media.jpeg(workspace.new / "PXL_20250101_000000000.jpg")
+    # The 2024 file can't be moved, as its year directory can't be created.
+    year = media.junk(workspace.library / "2024").read_bytes()
+    before = tree(workspace.new)
+
+    result = workspace.import_(succeed=False)
+
+    assert workspace.state() == {
+        "new": {
+            f"{PXL}.jpg": before[f"{PXL}.jpg"],
+            "PXL_20250101_000000000.jpg": before["PXL_20250101_000000000.jpg"],
+        },
+        "library": {
+            "2023/01/01/PXL_20230101_000000000.jpg": before[
+                "PXL_20230101_000000000.jpg"
+            ],
+            "2024": year,
+        },
+        "quarantine": {},
+    }
+    assert len(result.stdout.splitlines()) == 1
+
+
+def test_relative_paths(workspace):
+    media.jpeg(workspace.new / f"{PXL}.jpg")
+    before = tree(workspace.new)
+
+    result = workspace.run(
+        "import",
+        "-Q",
+        Path("..") / "quarantine",
+        ".",
+        Path("..") / "library",
+        cwd=workspace.new,
+    )
+
+    assert workspace.state() == {
+        "new": {},
+        "library": {f"2024/01/01/{PXL}.jpg": before[f"{PXL}.jpg"]},
+        "quarantine": {},
+    }
+    destination = Path("..") / "library" / "2024" / "01" / "01" / f"{PXL}.jpg"
+    assert result.stdout == f"{PXL}.jpg -> {destination}\n"
+
+
+def test_new_media_inside_library_refuses(workspace):
+    new = workspace.library / "incoming"
+    media.jpeg(new / f"{PXL}.jpg")
+    before = workspace.state()
+
+    workspace.run(
+        "import",
+        "-Q",
+        workspace.quarantine,
+        new,
+        workspace.library,
+        succeed=False,
+    )
+
+    assert workspace.state() == before

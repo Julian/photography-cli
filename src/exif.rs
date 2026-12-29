@@ -214,6 +214,11 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
         exif.date_time_original = tiff.ascii(&entries, DATE_TIME_ORIGINAL)?;
         exif.offset_time_original = tiff.ascii(&entries, OFFSET_TIME_ORIGINAL)?;
     }
+    // Some (TIFF/EP style) writers put these in IFD0 instead.
+    if exif.date_time_original.is_none() {
+        exif.date_time_original = tiff.ascii(&ifd0, DATE_TIME_ORIGINAL)?;
+        exif.offset_time_original = tiff.ascii(&ifd0, OFFSET_TIME_ORIGINAL)?;
+    }
     if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
         exif.gps_tags = tiff.ifd(offset)?.iter().map(|entry| entry.tag).collect();
     }
@@ -221,7 +226,7 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A little TIFF writer, for building test inputs.
@@ -328,6 +333,77 @@ mod tests {
     fn corrupt_jpeg() {
         let data = vec![0xFF, 0xD8, 0x00, 0x01];
         assert!(jpeg_exif_segment(&mut Cursor::new(data)).is_err());
+    }
+
+    #[test]
+    fn date_in_ifd0() {
+        let value = b"2020:02:02 02:02:02\0";
+        let mut data = b"II*\0".to_vec();
+        data.extend(8u32.to_le_bytes());
+        data.extend(1u16.to_le_bytes());
+        data.extend(DATE_TIME_ORIGINAL.to_le_bytes());
+        data.extend(ASCII.to_le_bytes());
+        data.extend(u32::try_from(value.len()).unwrap().to_le_bytes());
+        data.extend(26u32.to_le_bytes()); // 8 + 2 + 12 + 4
+        data.extend(0u32.to_le_bytes());
+        data.extend(value);
+        let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
+        assert_eq!(
+            exif.date_time_original.as_deref(),
+            Some("2020:02:02 02:02:02")
+        );
+    }
+
+    /// A tiny deterministic PRNG, so we can fuzz without dependencies.
+    pub(crate) struct XorShift(pub u64);
+
+    impl XorShift {
+        pub(crate) fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        pub(crate) fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).unwrap()
+        }
+
+        /// Randomly corrupt (and maybe truncate or extend) some bytes.
+        pub(crate) fn mutate(&mut self, data: &[u8]) -> Vec<u8> {
+            let mut data = data.to_vec();
+            for _ in 0..=self.below(8) {
+                if data.is_empty() {
+                    break;
+                }
+                let index = self.below(data.len());
+                data[index] = self.next().to_le_bytes()[0];
+            }
+            match self.below(4) {
+                0 => data.truncate(self.below(data.len() + 1)),
+                1 => data.extend((0..self.below(64)).map(|_| self.next().to_le_bytes()[0])),
+                _ => {}
+            }
+            data
+        }
+    }
+
+    #[test]
+    fn fuzz_does_not_panic() {
+        let big = tiff(true, "2024:01:08 04:37:40", &[1, 2, 3, 4]);
+        let little = tiff(false, "2024:01:08 04:37:40", &[1, 2, 3, 4]);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend(u16::try_from(little.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(&little);
+        jpeg.extend([0xFF, 0xDA, 0, 0]);
+
+        let mut rng = XorShift(0x5EED);
+        for _ in 0..20_000 {
+            let _ = parse_tiff(&mut Cursor::new(rng.mutate(&big)));
+            let _ = parse_tiff(&mut Cursor::new(rng.mutate(&little)));
+            let _ = jpeg_exif_segment(&mut Cursor::new(rng.mutate(&jpeg)));
+        }
     }
 
     #[test]

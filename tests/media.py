@@ -7,17 +7,16 @@ that the test suite can serve as a specification for any implementation.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-from io import BytesIO
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 from uuid import uuid4
 import os
 import struct
 
-from PIL import Image
-
 if TYPE_CHECKING:
     from pathlib import Path
+
+UTC = timezone.utc
 
 #: TIFF field types
 BYTE, ASCII, SHORT, LONG, RATIONAL = 1, 2, 3, 4, 5
@@ -27,6 +26,22 @@ OLD = datetime(2020, 2, 2, 12, tzinfo=UTC)
 
 _MP4_EPOCH = datetime(1904, 1, 1, tzinfo=UTC)
 
+#: A complete 1x1 (purple) baseline JPEG, without any EXIF data.
+_JPEG = bytes.fromhex(
+    """
+    ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e12
+    11101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51
+    575f626768673e4d71797064785c656763ffdb0043011112121815182f1a1a2f63423842
+    636363636363636363636363636363636363636363636363636363636363636363636363
+    6363636363636363636363636363ffc00011080001000103012200021101031101ffc400
+    1500010100000000000000000000000000000006ffc40014100100000000000000000000
+    000000000000ffc40014010100000000000000000000000000000005ffc4001411010000
+    0000000000000000000000000000ffda000c03010002110311003f009900a197ffd9
+    """,
+)
+#: Where in it to put an EXIF segment (just after the JFIF APP0 segment).
+_JPEG_EXIF_AT = 2 + 2 + 0x10
+
 
 def _encode(kind: int, value) -> tuple[int, bytes]:
     match kind:
@@ -34,7 +49,8 @@ def _encode(kind: int, value) -> tuple[int, bytes]:
             data = bytes(value)
             return len(data), data
         case 2:
-            data = value.encode("ascii") + b"\x00"
+            raw = value if isinstance(value, bytes) else value.encode("ascii")
+            data = raw + b"\x00"
             return len(data), data
         case 3:
             return len(value), struct.pack(f"<{len(value)}H", *value)
@@ -112,7 +128,7 @@ def tiff(
 
 def _exif_entries(
     taken: datetime | str | None,
-    offset: str | None,
+    offset: str | bytes | None,
 ) -> dict[int, tuple[int, object]]:
     exif: dict[int, tuple[int, object]] = {}
     if isinstance(taken, datetime):
@@ -164,7 +180,7 @@ def _description() -> tuple[int, tuple[int, object]]:
 def jpeg(
     path: Path,
     taken: datetime | str | None = None,
-    offset: str | None = None,
+    offset: str | bytes | None = None,
     gps: tuple[float, float] | None = None,
     gps_direction: bool = False,
     mtime: datetime | None = None,
@@ -178,21 +194,17 @@ def jpeg(
         exif=_exif_entries(taken=taken, offset=offset),
         gps=_gps_entries(gps, direction=gps_direction),
     )
-    buffer = BytesIO()
-    Image.new("RGB", (8, 8), "purple").save(
-        buffer,
-        format="JPEG",
-        exif=b"Exif\x00\x00" + exif,
-    )
+    segment = b"Exif\x00\x00" + exif
+    app1 = b"\xff\xe1" + struct.pack(">H", len(segment) + 2) + segment
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(buffer.getvalue())
+    path.write_bytes(_JPEG[:_JPEG_EXIF_AT] + app1 + _JPEG[_JPEG_EXIF_AT:])
     return _set_mtime(path, mtime)
 
 
 def dng(
     path: Path,
     taken: datetime | str | None = None,
-    offset: str | None = None,
+    offset: str | bytes | None = None,
     gps: tuple[float, float] | None = None,
     gps_direction: bool = False,
     mtime: datetime | None = None,

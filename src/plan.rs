@@ -535,6 +535,27 @@ impl Decider {
             if !lexists(&existing) {
                 continue;
             }
+            let is_symlink = fs::symlink_metadata(&existing).is_ok_and(|m| m.is_symlink());
+            if is_symlink {
+                problems.push(Problem::new(
+                    path,
+                    format!(
+                        "{} already exists in the library, but it's a symlink.",
+                        existing.display()
+                    ),
+                ));
+                continue;
+            }
+            if same_file::is_same_file(path, &existing).unwrap_or(false) {
+                problems.push(Problem::new(
+                    path,
+                    format!(
+                        "This is the very same file as {} (which is already in the library).",
+                        existing.display()
+                    ),
+                ));
+                continue;
+            }
             match existing.is_file().then(|| same_contents(path, &existing)) {
                 Some(Ok(true)) => *effect = Effect::Duplicated { better: existing },
                 Some(Err(error)) => problems.push(Problem::new(
@@ -573,7 +594,11 @@ impl Decider {
                 "is part of a cycle of duplicates"
             } else {
                 match decisions.get(&better) {
-                    None if better.starts_with(library) && better.is_file() => continue,
+                    None if better.starts_with(library)
+                        && fs::symlink_metadata(&better).is_ok_and(|m| m.is_file()) =>
+                    {
+                        continue;
+                    }
                     None => "doesn't seem to be getting imported",
                     Some(Effect::Trash | Effect::ConfirmTrash) => "is itself going to be trashed",
                     Some(_) => continue,
@@ -589,11 +614,24 @@ impl Decider {
         }
 
         let mut planned = Vec::with_capacity(decisions.len());
-        let mut destinations: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut destinations: HashMap<String, PathBuf> = HashMap::new();
         for (path, effect) in decisions {
             let destination = effect.destination(&relative(&path), library, quarantine);
+            let partial = crate::mover::partial_path(&destination);
+            if lexists(&partial) {
+                problems.push(Problem::new(
+                    &path,
+                    format!(
+                        "{} exists, which looks like a partial copy left by an earlier run. \
+                         Check it's safe to delete, and delete it.",
+                        partial.display()
+                    ),
+                ));
+            }
+            // Be conservative, and consider paths differing only by case or
+            // Unicode normalization to collide, as they do on some filesystems.
             let other = destinations
-                .entry(destination.clone())
+                .entry(collision_key(&destination))
                 .or_insert_with(|| path.clone());
             if *other != path {
                 problems.push(Problem::new(
@@ -650,6 +688,11 @@ fn walk(directory: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Problem>)
         let path = join(directory, name);
         if kind.is_dir() {
             walk(&path, files, problems);
+        } else if kind.is_symlink() {
+            problems.push(Problem::new(
+                &path,
+                "This is a symlink, which we won't import (as we'd move the link, not the file).",
+            ));
         } else {
             files.push(path);
         }
@@ -684,11 +727,13 @@ fn parse_offset(offset: &str) -> Option<FixedOffset> {
     if bytes.len() != 6 || bytes[3] != b':' {
         return None;
     }
+    // N.B. work on bytes, as the value may not be ASCII (so slicing the
+    //      string itself could split a character).
     let digits = |range: std::ops::Range<usize>| -> Option<i32> {
-        let part = &offset[range];
-        part.bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| part.parse().ok())?
+        bytes[range].iter().try_fold(0, |total, byte| {
+            byte.is_ascii_digit()
+                .then(|| total * 10 + i32::from(byte - b'0'))
+        })
     };
     let seconds = digits(1..3)? * 3600 + digits(4..6)? * 60;
     match bytes[0] {
@@ -696,6 +741,15 @@ fn parse_offset(offset: &str) -> Option<FixedOffset> {
         b'-' => FixedOffset::west_opt(seconds),
         _ => None,
     }
+}
+
+/// A key for a path which is equal for paths some filesystems consider equal.
+fn collision_key(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// The given datetime, if it's a plausible time for a photo to be taken.
@@ -795,6 +849,33 @@ mod tests {
                 .local_minus_utc(),
             0
         );
+    }
+
+    #[test]
+    fn non_ascii_offsets_are_ignored() {
+        for offset in [
+            "\u{FFFD}:00",
+            "é0:00",
+            "+0é:00",
+            "+00:é0",
+            "+\u{FFFD}",
+            "+٠٠:٠٠",
+        ] {
+            let parsed = exif_datetime(Some("2024:01:08 04:37:40"), Some(offset)).unwrap();
+            assert_eq!(parsed.offset().local_minus_utc(), 0, "{offset:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_exif_datetimes_do_not_panic() {
+        let mut rng = crate::exif::tests::XorShift(0xDA7E);
+        let date = b"2024:01:08 04:37:40";
+        let offset = b"-05:00";
+        for _ in 0..20_000 {
+            let date = String::from_utf8_lossy(&rng.mutate(date)).into_owned();
+            let offset = String::from_utf8_lossy(&rng.mutate(offset)).into_owned();
+            let _ = exif_datetime(Some(&date), Some(&offset));
+        }
     }
 
     #[test]

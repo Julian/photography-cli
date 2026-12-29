@@ -153,6 +153,36 @@ mod tests {
     }
 
     #[test]
+    fn largesize_box() {
+        let seconds = u32::try_from(1_700_000_000 + MP4_EPOCH_OFFSET).unwrap();
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend(seconds.to_be_bytes());
+        payload.extend([0u8; 92]);
+        let mvhd = boxed(*b"mvhd", &payload);
+        let mut data = boxed(*b"ftyp", b"isom\0\0\x02\0");
+        data.extend(1u32.to_be_bytes());
+        data.extend(b"moov");
+        data.extend(u64::try_from(mvhd.len() + 16).unwrap().to_be_bytes());
+        data.extend(&mvhd);
+        assert_eq!(
+            creation_time_from(&mut Cursor::new(data)).unwrap(),
+            Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+        );
+    }
+
+    #[test]
+    fn fuzz_does_not_panic() {
+        let mut payload = vec![1, 0, 0, 0];
+        payload.extend(u64::MAX.to_be_bytes());
+        payload.extend([0u8; 100]);
+        let valid = mp4(&payload);
+        let mut rng = crate::exif::tests::XorShift(0xF00D);
+        for _ in 0..20_000 {
+            let _ = creation_time_from(&mut Cursor::new(rng.mutate(&valid)));
+        }
+    }
+
+    #[test]
     fn malformed() {
         let data = b"PXL_20240101_000000000.mp4: some junk\n".to_vec();
         assert!(creation_time_from(&mut Cursor::new(data)).is_err());

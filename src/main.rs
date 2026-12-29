@@ -9,10 +9,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
+use crate::mover::{INTERRUPTED, MoveError};
 use crate::plan::{Decider, Effect, Planned, Siblings};
 
 /// Manage photos and my photography library.
@@ -41,10 +44,7 @@ enum Command {
     /// Try to find a RAW file from a given JPEG.
     ///
     /// Exits unsuccessfully if one isn't found, or if this isn't a JPEG.
-    Raw {
-        #[arg(value_parser = existing_path)]
-        jpeg: PathBuf,
-    },
+    Raw { jpeg: PathBuf },
 }
 
 #[derive(Debug, clap::Args)]
@@ -59,16 +59,13 @@ struct Arguments {
         long = "quarantine-into",
         value_name = "QUARANTINE",
         default_value_os_t = default_quarantine(),
-        value_parser = normalized,
     )]
     quarantine: PathBuf,
 
     /// The directory of new photos/videos.
-    #[arg(value_parser = existing_directory)]
     new_media: PathBuf,
 
     /// The photo library.
-    #[arg(value_parser = existing_directory)]
     library: PathBuf,
 }
 
@@ -81,10 +78,9 @@ fn default_quarantine() -> PathBuf {
 }
 
 /// Normalize a path, dropping `.` components (like Python's `pathlib` does).
-#[allow(clippy::unnecessary_wraps)] // clap value parsers return Results
-fn normalized(path: &str) -> Result<PathBuf, String> {
+fn normalized(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
-    for component in Path::new(path).components() {
+    for component in path.components() {
         if component != Component::CurDir {
             result.push(component);
         }
@@ -92,33 +88,51 @@ fn normalized(path: &str) -> Result<PathBuf, String> {
     if result.as_os_str().is_empty() {
         result.push(".");
     }
-    Ok(result)
+    result
 }
 
-fn existing_path(path: &str) -> Result<PathBuf, String> {
-    let path = normalized(path)?;
-    if path.exists() {
-        Ok(path)
-    } else {
-        Err(format!("{} does not exist.", path.display()))
+/// Exit with a usage error.
+fn usage_error(message: impl std::fmt::Display) -> ! {
+    Cli::command()
+        .error(ErrorKind::ValueValidation, message)
+        .exit()
+}
+
+fn existing_path(path: &Path, what: &str) -> PathBuf {
+    let path = normalized(path);
+    if !path.exists() {
+        usage_error(format!(
+            "Invalid value for '{what}': {} does not exist.",
+            path.display()
+        ));
     }
+    path
 }
 
-fn existing_directory(path: &str) -> Result<PathBuf, String> {
-    let path = existing_path(path)?;
-    if path.is_dir() {
-        Ok(path)
-    } else {
-        Err(format!("{} is not a directory.", path.display()))
+fn existing_directory(path: &Path, what: &str) -> PathBuf {
+    let path = existing_path(path, what);
+    if !path.is_dir() {
+        usage_error(format!(
+            "Invalid value for '{what}': {} is not a directory.",
+            path.display()
+        ));
     }
+    path
 }
 
-/// The exit code for bad command line arguments.
-const USAGE: u8 = 2;
+/// Whether we've started moving files (after which Ctrl-C finishes up).
+static EXECUTING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
+    let _ = ctrlc::set_handler(|| {
+        if !EXECUTING.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        eprintln!("Interrupted! Stopping after the current file (interrupt again to quit now).");
+    });
+
     match Cli::parse().command {
-        Command::Raw { jpeg } => raw(&jpeg),
+        Command::Raw { jpeg } => raw(&existing_path(&jpeg, "JPEG")),
         Command::Import(arguments) => run(&arguments, |_| true),
         Command::Cull(arguments) => run(&arguments, Effect::trashes),
     }
@@ -142,35 +156,37 @@ fn raw(jpeg: &Path) -> ExitCode {
 }
 
 fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
-    let Arguments {
-        dry_run,
-        quarantine,
-        new_media,
-        library,
-    } = arguments;
+    let new_media = existing_directory(&arguments.new_media, "NEW_MEDIA");
+    let library = existing_directory(&arguments.library, "LIBRARY");
+    let quarantine = normalized(&arguments.quarantine);
 
-    if mover::lexists(quarantine) {
-        eprintln!(
-            "error: Invalid value for '--quarantine-into': {} already exists!",
+    if mover::lexists(&quarantine) {
+        usage_error(format!(
+            "Invalid value for '--quarantine-into': {} already exists!",
             quarantine.display(),
-        );
-        return ExitCode::from(USAGE);
+        ));
     }
-    let inside = match (library.canonicalize(), new_media.canonicalize()) {
-        (Ok(library), Ok(new_media)) => library.starts_with(new_media),
-        _ => false,
-    };
-    if inside {
-        eprintln!(
-            "error: Invalid value for 'LIBRARY': {} is inside {}!",
-            library.display(),
-            new_media.display(),
-        );
-        return ExitCode::from(USAGE);
+    if let (Ok(canonical_library), Ok(canonical_new)) =
+        (library.canonicalize(), new_media.canonicalize())
+    {
+        if canonical_library.starts_with(&canonical_new) {
+            usage_error(format!(
+                "Invalid value for 'LIBRARY': {} is inside {}!",
+                library.display(),
+                new_media.display(),
+            ));
+        }
+        if canonical_new.starts_with(&canonical_library) {
+            usage_error(format!(
+                "Invalid value for 'NEW_MEDIA': {} is inside {}!",
+                new_media.display(),
+                library.display(),
+            ));
+        }
     }
 
     let decider = Decider { now: Utc::now() };
-    let (planned, problems) = decider.plan(new_media, library, quarantine);
+    let (planned, problems) = decider.plan(&new_media, &library, &quarantine);
     if !problems.is_empty() {
         for problem in &problems {
             eprintln!("error: {problem}");
@@ -194,20 +210,32 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
             eprintln!("note: {}: {reason}", each.source.display());
         }
     }
-    execute(&selected, *dry_run)
+    execute(&selected, arguments.dry_run)
 }
 
 fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stdout = io::stdout().lock();
     let mut result = ExitCode::SUCCESS;
+    EXECUTING.store(true, Ordering::SeqCst);
     for each in planned {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            result = ExitCode::from(130);
+            break;
+        }
         if !dry_run && let Err(error) = mover::move_file(&each.source, &each.destination) {
-            eprintln!(
-                "error: Couldn't move {} to {}: {error}",
-                each.source.display(),
-                each.destination.display(),
-            );
+            match error {
+                MoveError::NotMoved(error) => eprintln!(
+                    "error: Couldn't move {} to {}: {error}",
+                    each.source.display(),
+                    each.destination.display(),
+                ),
+                MoveError::SourceNotRemoved(error) => eprintln!(
+                    "error: {} was copied to {}, but couldn't then be removed: {error}",
+                    each.source.display(),
+                    each.destination.display(),
+                ),
+            }
             result = ExitCode::FAILURE;
             break;
         }
@@ -231,13 +259,18 @@ fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
         "{}",
         format!("{verb} {total} file(s). {}", summary.join(", ")).trim_end()
     );
+    if result != ExitCode::SUCCESS && !dry_run {
+        eprintln!(
+            "Stopped early. Nothing is lost: everything listed above was moved, and everything \
+             else is still where it was. To continue, re-run (with a new --quarantine-into, if the \
+             quarantine directory now exists).",
+        );
+    }
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
-
     use super::*;
 
     #[test]
@@ -247,9 +280,9 @@ mod tests {
 
     #[test]
     fn normalizing() {
-        assert_eq!(normalized("./a/./b/").unwrap(), Path::new("a/b"));
-        assert_eq!(normalized(".").unwrap(), Path::new("."));
-        assert_eq!(normalized("/a//b").unwrap(), Path::new("/a/b"));
-        assert_eq!(normalized("../a").unwrap(), Path::new("../a"));
+        assert_eq!(normalized(Path::new("./a/./b/")), Path::new("a/b"));
+        assert_eq!(normalized(Path::new(".")), Path::new("."));
+        assert_eq!(normalized(Path::new("/a//b")), Path::new("/a/b"));
+        assert_eq!(normalized(Path::new("../a")), Path::new("../a"));
     }
 }

@@ -45,7 +45,6 @@ cache-keys = [
 
 [dependency-groups]
 dev = [
-  "pillow>=11",  # for building test media
   "pudb>=2025.1",
   "pytest>=8.4.1",
 ]

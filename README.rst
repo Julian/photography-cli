@@ -19,7 +19,7 @@ It's written in Rust, but distributed (as a single binary) via PyPI, so either o
     $ uv tool install photography
     $ pipx install photography
 
-will install it (as will ``cargo install --git https://github.com/Julian/photography-cli``).
+will install it (as will ``cargo install --locked --git https://github.com/Julian/photography-cli``).
 
 
 Usage
@@ -34,7 +34,10 @@ Photos and videos are filed into ``LIBRARY/YYYY/MM/DD/``.
 Anything the tool isn't sure about is moved into a quarantine directory (``~/Desktop/quarantined`` by default, or wherever ``--quarantine-into`` says, which must not already exist) for a human to look at.
 
 Every file is examined *before* anything is moved.
-If anything at all seems wrong -- an unknown file type, a file that can't be read, two files which would land in the same place, a "duplicate" whose better copy isn't being kept -- nothing is moved, and the problems are listed.
+If anything at all seems wrong -- an unknown file type, a file that can't be read, a symlink, two files which would land in the same place (even differing only by case), a "duplicate" whose better copy isn't being kept, a leftover partial copy from an interrupted run -- nothing is moved, and the problems are listed.
+
+If moving fails partway (e.g. a disk fills up), or is interrupted with Ctrl-C, it stops after the current file.
+Nothing is lost: every file is where it started or where it was going (or both, if an original couldn't be deleted after being copied), and re-running picks up where it left off (with a new ``--quarantine-into``, if the quarantine directory was created).
 
 ``photography cull`` does the same examination, but only moves the files which are known junk into the trash.
 ``photography raw JPEG`` prints the RAW file corresponding to a JPEG, if there is one.
@@ -62,9 +65,15 @@ Photos and videos
     * the metadata (EXIF ``DateTimeOriginal`` for photos, the ``mvhd`` creation time for MP4/MOV videos),
     * the file's modification time, unless it's from the last few days (in which case it's probably just when the file was copied).
 
+    Files whose names we don't recognize (e.g. ``DSC_1234.JPG``) use just the other two.
+
     A file name date is trusted if it's the earliest of these.
     Otherwise, if the dates are all within a day of each other, the earliest is used.
-    If they disagree (or there are none), the file is quarantined into ``keep/``.
+    If they disagree (or there are none), the file is quarantined into ``keep/``, and a note explains why.
+
+    The folder is the calendar date of whichever date was chosen, *in its own time zone*.
+    Pixel file names and modification times are in UTC, so (for example) a Pixel photo taken at 10pm in New York is filed under the next day.
+    EXIF dates with an ``OffsetTimeOriginal`` are local (and those without one are treated as UTC).
 
 Files with numeric or UUID names
     are quarantined into ``keep/``, since their metadata is often unreliable.
@@ -72,8 +81,8 @@ Files with numeric or UUID names
 Anything else
     (e.g. HEIC, PNG, other RAW formats) isn't handled yet, and stops the import.
 
-Moves never overwrite anything.
-Moves across filesystems are done by copying, verifying the copy, and only then deleting the original.
+Moves never overwrite anything (atomically so, wherever the filesystem supports hard links).
+Moves across filesystems are done by copying, verifying the copy against a fresh read of the original, syncing it to disk, and only then deleting the original.
 
 
 Development
@@ -87,4 +96,5 @@ Run it (along with linters and the Rust unit tests) with ``nox``, or directly wi
 which tests the binary installed into the virtualenv.
 Set ``PHOTOGRAPHY_BIN`` to test some other binary (e.g. ``target/debug/photography`` after a ``cargo build``).
 
-Releases are made by bumping the version in ``Cargo.toml`` and pushing a matching ``v<version>`` tag.
+To release, bump the version in ``Cargo.toml`` (versions look like ``YEAR.MONTH.N``, with no leading zeros), run ``cargo check`` so ``Cargo.lock`` is updated too, commit both, and push a matching ``v<version>`` tag.
+CI checks the tag matches, builds wheels for Linux, macOS and Windows, and publishes them to PyPI.
