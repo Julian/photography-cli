@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::when::{self, When};
+
 /// TIFF tags we care about.
 const EXIF_IFD_POINTER: u16 = 0x8769;
 const GPS_IFD_POINTER: u16 = 0x8825;
@@ -31,8 +33,7 @@ const MAX_ASCII: u32 = 1024;
 /// The bits of EXIF data we look at.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Exif {
-    pub date_time_original: Option<String>,
-    pub offset_time_original: Option<String>,
+    pub taken: Option<When>,
     pub gps_tags: BTreeSet<u16>,
 }
 
@@ -212,23 +213,32 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
     let ifd0_offset = tiff.u32([header[4], header[5], header[6], header[7]]);
     let ifd0 = tiff.ifd(ifd0_offset)?;
 
-    let mut exif = Exif::default();
-    if let Some(offset) = tiff.pointer(&ifd0, EXIF_IFD_POINTER) {
-        let entries = tiff.ifd(offset)?;
-        exif.date_time_original = tiff.ascii(&entries, DATE_TIME_ORIGINAL)?;
-        exif.offset_time_original = tiff.ascii(&entries, OFFSET_TIME_ORIGINAL)?;
-    }
+    let (mut date_time_original, mut offset_time_original) =
+        if let Some(offset) = tiff.pointer(&ifd0, EXIF_IFD_POINTER) {
+            let entries = tiff.ifd(offset)?;
+            (
+                tiff.ascii(&entries, DATE_TIME_ORIGINAL)?,
+                tiff.ascii(&entries, OFFSET_TIME_ORIGINAL)?,
+            )
+        } else {
+            (None, None)
+        };
     // Some (TIFF/EP style) writers put these in IFD0 instead.
-    if exif.date_time_original.is_none() {
-        exif.date_time_original = tiff.ascii(&ifd0, DATE_TIME_ORIGINAL)?;
+    if date_time_original.is_none() {
+        date_time_original = tiff.ascii(&ifd0, DATE_TIME_ORIGINAL)?;
     }
-    if exif.offset_time_original.is_none() {
-        exif.offset_time_original = tiff.ascii(&ifd0, OFFSET_TIME_ORIGINAL)?;
+    if offset_time_original.is_none() {
+        offset_time_original = tiff.ascii(&ifd0, OFFSET_TIME_ORIGINAL)?;
     }
-    if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
-        exif.gps_tags = tiff.ifd(offset)?.iter().map(|entry| entry.tag).collect();
-    }
-    Ok(exif)
+    let gps_tags = if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
+        tiff.ifd(offset)?.iter().map(|entry| entry.tag).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let taken = date_time_original
+        .as_deref()
+        .and_then(|date| when::parse_exif(date, offset_time_original.as_deref()));
+    Ok(Exif { taken, gps_tags })
 }
 
 #[cfg(test)]
@@ -294,8 +304,7 @@ pub mod tests {
         assert_eq!(
             exif,
             Exif {
-                date_time_original: Some("2024:01:08 04:37:40".into()),
-                offset_time_original: None,
+                taken: when::parse_exif("2024:01:08 04:37:40", None),
                 gps_tags: BTreeSet::from([1, 3]),
             },
         );
@@ -305,10 +314,7 @@ pub mod tests {
     fn big_endian() {
         let data = tiff(true, "2024:01:08 04:37:40", &[2]);
         let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
-        assert_eq!(
-            exif.date_time_original.as_deref(),
-            Some("2024:01:08 04:37:40")
-        );
+        assert_eq!(exif.taken, when::parse_exif("2024:01:08 04:37:40", None));
         assert_eq!(exif.gps_tags, BTreeSet::from([2]));
     }
 
@@ -354,10 +360,7 @@ pub mod tests {
         data.extend(0u32.to_le_bytes());
         data.extend(value);
         let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
-        assert_eq!(
-            exif.date_time_original.as_deref(),
-            Some("2020:02:02 02:02:02")
-        );
+        assert_eq!(exif.taken, when::parse_exif("2020:02:02 02:02:02", None));
     }
 
     /// A tiny deterministic PRNG, so we can fuzz without dependencies.
@@ -429,10 +432,9 @@ pub mod tests {
 
         let exif = parse_tiff(&mut Cursor::new(data)).unwrap();
         assert_eq!(
-            exif.date_time_original.as_deref(),
-            Some("2020:02:02 02:02:02")
+            exif.taken,
+            when::parse_exif("2020:02:02 02:02:02", Some("-05:00")),
         );
-        assert_eq!(exif.offset_time_original.as_deref(), Some("-05:00"));
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Deciding what to do with each new file.
+//! Planning what to do with each new file.
 //!
-//! Nothing in here moves anything -- it's always safe to plan.
+//! Nothing in here moves anything -- planning is always side-effect-free,
+//! and produces a [`Plan`] only when every file is accounted for with no
+//! problems.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -10,90 +11,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use jiff::tz::Offset;
-use jiff::{SignedDuration, Timestamp, civil};
+use jiff::Timestamp;
+use walkdir::WalkDir;
 
+use crate::media::{self, Kind, split_suffix};
 use crate::mover::{lexists, openable, partial_path};
-use crate::{exif, mp4};
-
-/// The earliest year we assume we'll ever see a photo from.
-const EARLIEST_YEAR: i16 = 1989;
-
-/// File modification times newer than this long ago are assumed to be the
-/// time some broken filesystem copied the file, rather than when it was taken.
-const MTIME_TRUST_WINDOW: SignedDuration = SignedDuration::from_hours(72);
-
-/// How far apart the different dates we find for a file can be before we
-/// consider them to disagree (and therefore need a human to look).
-///
-/// We allow for 24 hours of difference because we're not always sure about
-/// time zones, and somewhere has probably introduced naive datetimes.
-const DATE_TOLERANCE: SignedDuration = SignedDuration::from_hours(24);
-
-const JPEG_SUFFIXES: &[&str] = &[".jpg", ".jpeg"];
-const RAW_SUFFIXES: &[&str] = &[".dng"]; // TODO: other RAW extensions
-const VIDEO_SUFFIXES: &[&str] = &[".mp4", ".mov"];
-
-/// GPS tags which occasionally seem missing from RAWs, and I guess who cares:
-/// `GPSVersionID`, `GPSImgDirectionRef` and `GPSImgDirection`.
-const IGNORED_MISSING_GPS_TAGS: &[u16] = &[0, 16, 17];
-
-/// A point in time together with the UTC offset it was recorded in.
-///
-/// Equality and ordering compare only the instant (not the offset), so stable
-/// sorting breaks same-instant ties by preference order while preserving the
-/// local calendar date for folder layout.
-#[derive(Debug, Clone, Copy)]
-pub struct When {
-    instant: Timestamp,
-    offset: Offset,
-}
-
-impl When {
-    const fn utc(instant: Timestamp) -> Self {
-        Self {
-            instant,
-            offset: Offset::UTC,
-        }
-    }
-
-    fn from_civil(datetime: civil::DateTime, offset: Offset) -> Option<Self> {
-        offset
-            .to_timestamp(datetime)
-            .ok()
-            .map(|instant| Self { instant, offset })
-    }
-
-    fn date(self) -> civil::Date {
-        self.offset.to_datetime(self.instant).date()
-    }
-}
-
-impl PartialEq for When {
-    fn eq(&self, other: &Self) -> bool {
-        self.instant == other.instant
-    }
-}
-
-impl Eq for When {}
-
-impl PartialOrd for When {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for When {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.instant.cmp(&other.instant)
-    }
-}
-
-impl fmt::Display for When {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.instant.display_with_offset(self.offset))
-    }
-}
+use crate::when::{self, Disagreement, When};
 
 /// Something seems off about a file we're dealing with.
 ///
@@ -117,28 +40,6 @@ impl Problem {
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.path.display(), self.description)
-    }
-}
-
-/// The dates we found for a file, when they disagree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Disagreement {
-    pub path: Option<When>,
-    pub metadata: Option<When>,
-    pub mtime: Option<When>,
-}
-
-impl fmt::Display for Disagreement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let show =
-            |when: Option<When>| when.map_or_else(|| "-".to_owned(), |when| when.to_string());
-        write!(
-            f,
-            "dates disagree (path: {}, metadata: {}, mtime: {})",
-            show(self.path),
-            show(self.metadata),
-            show(self.mtime),
-        )
     }
 }
 
@@ -181,8 +82,7 @@ impl Effect {
         matches!(self, Self::Trash | Self::Duplicated { .. })
     }
 
-    /// Where this effect will move the source file (relative to the new
-    /// media directory) to.
+    /// Where this effect will move `source` (relative to the new media dir) to.
     pub fn destination(&self, source: &Path, library: &Path, quarantine: &Path) -> PathBuf {
         let name = source.file_name().unwrap_or_default();
         match self {
@@ -224,7 +124,7 @@ impl Effect {
     }
 }
 
-/// A file we've decided what to do with.
+/// A single planned move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub source: PathBuf,
@@ -232,32 +132,99 @@ pub struct Planned {
     pub destination: PathBuf,
 }
 
-/// Join a file name onto a directory, without introducing a leading `./`.
-fn join(directory: &Path, name: impl AsRef<Path>) -> PathBuf {
-    if directory.as_os_str().is_empty() || directory == Path::new(".") {
-        name.as_ref().to_path_buf()
-    } else {
-        directory.join(name)
+/// A validated, collision-free sequence of file moves ready to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    moves: Vec<Planned>,
+}
+
+impl Plan {
+    /// Examine every file in `new_media` and build a validated move plan.
+    ///
+    /// Returns `Err(problems)` if anything needs attention, so an invalid
+    /// plan can never be executed.
+    pub fn build(
+        new_media: &Path,
+        library: &Path,
+        quarantine: &Path,
+        now: Timestamp,
+    ) -> Result<Self, Vec<Problem>> {
+        let mut siblings = Siblings::default();
+        let mut decisions: BTreeMap<PathBuf, Effect> = BTreeMap::new();
+        let mut problems = Vec::new();
+
+        for path in walk_files(new_media, &mut problems) {
+            match decide(&path, new_media, now, &mut siblings) {
+                Ok(effect) => {
+                    decisions.insert(path, effect);
+                }
+                Err(problem) => problems.push(problem),
+            }
+        }
+
+        propagate_raw_missing_data(&mut decisions);
+        deduplicate_against_library(
+            &mut decisions,
+            new_media,
+            library,
+            quarantine,
+            &mut problems,
+        );
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        let moves = assign_destinations(decisions, new_media, library, quarantine, &mut problems);
+
+        if problems.is_empty() {
+            Ok(Self { moves })
+        } else {
+            problems.sort_by_key(|problem| problem.path.display().to_string());
+            Err(problems)
+        }
+    }
+
+    /// Keep only moves that trash known junk (for `cull`).
+    pub fn only_trash(self) -> Self {
+        Self {
+            moves: self
+                .moves
+                .into_iter()
+                .filter(|each| each.effect.trashes())
+                .collect(),
+        }
+    }
+
+    pub fn moves(&self) -> &[Planned] {
+        &self.moves
     }
 }
 
-/// Split a file name into its stem and suffix (the same way Python does).
-fn split_suffix(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(index) if index > 0 && index < name.len() - 1 => name.split_at(index),
-        _ => (name, ""),
+/// Find the RAW file corresponding to a JPEG image.
+pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, Problem> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if Kind::from_name(&name) != Some(Kind::Jpeg) {
+        return Err(Problem::new(
+            path,
+            "We're looking for the RAW file for a non-JPEG!",
+        ));
     }
-}
-
-fn suffix_in(name: &str, suffixes: &[&str]) -> bool {
-    let (_, suffix) = split_suffix(name);
-    suffixes.contains(&suffix.to_lowercase().as_str())
-}
-
-fn is_known_media_suffix(suffix_lower: &str) -> bool {
-    JPEG_SUFFIXES.contains(&suffix_lower)
-        || RAW_SUFFIXES.contains(&suffix_lower)
-        || VIDEO_SUFFIXES.contains(&suffix_lower)
+    let superstem = name.split('.').next().unwrap_or_default();
+    if superstem.is_empty() {
+        return Ok(None);
+    }
+    let raws = siblings.raws_matching(path, |each| each.split('.').next() == Some(superstem))?;
+    match raws.as_slice() {
+        [] => Ok(None),
+        [raw] => Ok(Some(raw.clone())),
+        raws => Err(Problem::new(
+            path,
+            format!(
+                "We seem to have more than one raw file for the same image! Found: {}",
+                raws.iter()
+                    .map(|each| each.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        )),
+    }
 }
 
 /// A cache of directory listings (of regular files), as we look at siblings a lot.
@@ -295,7 +262,7 @@ impl Siblings {
             .iter()
             .filter(|each| {
                 let name = each.file_name().unwrap_or_default().to_string_lossy();
-                predicate(&name) && suffix_in(&name, RAW_SUFFIXES)
+                predicate(&name) && Kind::from_name(&name) == Some(Kind::Raw)
             })
             .cloned()
             .collect())
@@ -323,227 +290,61 @@ impl Siblings {
     }
 }
 
-/// Find the RAW file for this (JPEG) image.
-pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, Problem> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if !suffix_in(&name, JPEG_SUFFIXES) {
+fn decide(
+    path: &Path,
+    root: &Path,
+    now: Timestamp,
+    siblings: &mut Siblings,
+) -> Result<Effect, Problem> {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return Err(Problem::new(path, "This file name isn't valid UTF-8."));
+    };
+
+    if let Some(effect) = decide_dotfile(path, name, root) {
+        return Ok(effect);
+    }
+
+    let (stem, suffix) = split_suffix(name);
+    let Some(kind) = Kind::from_suffix(suffix) else {
         return Err(Problem::new(
             path,
-            "We're looking for the RAW file for a non-JPEG!",
+            format!("We haven't yet handled '{}' files.", suffix.to_lowercase()),
         ));
+    };
+
+    if let Some(effect) = decide_pixel_duplicate(path, name, stem, suffix, kind, siblings)? {
+        return Ok(effect);
     }
-    let superstem = name.split('.').next().unwrap_or_default();
-    if superstem.is_empty() {
-        return Ok(None);
-    }
-    let raws = siblings.raws_matching(path, |each| each.split('.').next() == Some(superstem))?;
-    match raws.as_slice() {
-        [] => Ok(None),
-        [raw] => Ok(Some(raw.clone())),
-        raws => Err(Problem::new(
-            path,
-            format!(
-                "We seem to have more than one raw file for the same image! Found: {}",
-                raws.iter()
-                    .map(|each| each.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-        )),
-    }
-}
 
-/// Decides what to do with files, as of a particular moment.
-pub struct Decider {
-    pub now: Timestamp,
-}
-
-impl Decider {
-    /// Decide what we want to do with this file (which is inside `root`).
-    ///
-    /// Nothing happens from calling this -- it just decides what we *will*
-    /// want to do with the file.
-    fn decide(&self, path: &Path, root: &Path, siblings: &mut Siblings) -> Result<Effect, Problem> {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return Err(Problem::new(path, "This file name isn't valid UTF-8."));
-        };
-
-        if let Some(effect) = decide_dotfile(path, name, root) {
-            return Ok(effect);
-        }
-
-        let (stem, suffix) = split_suffix(name);
-        let suffix_lower = suffix.to_lowercase();
-        if !is_known_media_suffix(&suffix_lower) {
-            return Err(Problem::new(
+    if kind == Kind::Jpeg
+        && let Some(raw) = raw_for(path, siblings)?
+    {
+        return match media::raw_missing_gps(path, &raw) {
+            Ok(true) => Ok(Effect::RawMissingData { raw }),
+            Ok(false) => Ok(Effect::Duplicated { better: raw }),
+            Err(("raw", error)) => Err(Problem::new(
                 path,
-                format!("We haven't yet handled '{suffix_lower}' files."),
-            ));
-        }
-
-        if let Some(effect) =
-            decide_pixel_duplicate(path, name, stem, suffix, &suffix_lower, siblings)?
-        {
-            return Ok(effect);
-        }
-
-        self.decide_media(path, stem, &suffix_lower, siblings)
-    }
-
-    fn decide_media(
-        &self,
-        path: &Path,
-        stem: &str,
-        suffix_lower: &str,
-        siblings: &mut Siblings,
-    ) -> Result<Effect, Problem> {
-        let unreadable =
-            |error: io::Error| Problem::new(path, format!("Couldn't read this file: {error}"));
-        let metadata_datetime = if VIDEO_SUFFIXES.contains(&suffix_lower) {
-            mp4::creation_time(path).map_err(unreadable)?.map(When::utc)
-        } else if JPEG_SUFFIXES.contains(&suffix_lower) {
-            if let Some(raw) = raw_for(path, siblings)? {
-                return compare_raw_pair(path, &raw);
-            }
-            photo_datetime(&exif::read(path).map_err(unreadable)?)
-        } else {
-            debug_assert!(RAW_SUFFIXES.contains(&suffix_lower));
-            photo_datetime(&exif::read(path).map_err(unreadable)?)
+                format!("Couldn't read {}: {error}", raw.display()),
+            )),
+            Err((_, error)) => Err(Problem::new(
+                path,
+                format!("Couldn't read this file: {error}"),
+            )),
         };
-
-        let mtime = fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .map_err(unreadable)?;
-        let mtime = Timestamp::try_from(mtime).ok().map(When::utc);
-        Ok(self.if_dates_match(stem, metadata_datetime, mtime))
     }
 
-    /// Import if the file path, metadata and mtime dates match.
-    ///
-    /// Otherwise (or if all 3 seem wrong) manually import.
-    fn if_dates_match(&self, stem: &str, metadata: Option<When>, mtime: Option<When>) -> Effect {
-        // If the mtime is in the past few days (or in the future), ignore it,
-        // as probably we have media whose mtime has been lost and set to when
-        // we copied the files from whatever broken filesystem they came from.
-        let from_mtime = plausible(mtime, self.now - MTIME_TRUST_WINDOW);
+    let unreadable =
+        |error: io::Error| Problem::new(path, format!("Couldn't read this file: {error}"));
+    let metadata = kind.metadata_datetime(path).map_err(unreadable)?;
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(unreadable)?;
+    let mtime = Timestamp::try_from(mtime).ok().map(When::utc);
 
-        let mut from_path = None;
-        let normalized = stem.replace('-', "_");
-        let parts: Vec<&str> = normalized.splitn(3, '_').collect();
-        match parts.as_slice() {
-            [prefix, ymd, rest] if matches!(*prefix, "PXL" | "IMG" | "VID") => {
-                from_path = self.datetime_from(ymd, rest);
-            }
-            _ if stem.starts_with(|c: char| c.is_ascii_digit())
-                || uuid::Uuid::try_parse(stem).is_ok() =>
-            {
-                return Effect::ManualImport { reason: None };
-            }
-            // Some naming scheme we don't (yet?) know how to parse, e.g.
-            // DSC_1234.JPG, so rely on the other dates we've got.
-            _ => {}
-        }
-
-        let from_metadata = plausible(metadata, self.now);
-
-        // Sorting is stable, so on ties we prefer path, then metadata.
-        let mut dates: Vec<When> = [from_path, from_metadata, from_mtime]
-            .into_iter()
-            .flatten()
-            .collect();
-        dates.sort();
-        match dates.as_slice() {
-            [] => Effect::ManualImport { reason: None },
-            [date] => Effect::Import { date: *date },
-            [earliest, .., latest] => {
-                // Trust path dates a lot
-                if Some(*earliest) == from_path {
-                    Effect::Import { date: *earliest }
-                } else if latest.instant.duration_since(earliest.instant) > DATE_TOLERANCE {
-                    Effect::ManualImport {
-                        reason: Some(Disagreement {
-                            path: from_path,
-                            metadata: from_metadata,
-                            mtime: from_mtime,
-                        }),
-                    }
-                } else {
-                    Effect::Import { date: *earliest }
-                }
-            }
-        }
-    }
-
-    /// Parse a datetime out of the `PXL_`-style file name's date/time parts.
-    fn datetime_from(&self, ymd: &str, time_and_rest: &str) -> Option<When> {
-        let time = time_and_rest.split(['.', '_']).next().unwrap_or_default();
-        if ymd.len() != 8 || !ymd.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let date = civil::Date::new(
-            ymd[..4].parse().ok()?,
-            ymd[4..6].parse().ok()?,
-            ymd[6..].parse().ok()?,
-        )
-        .ok()?;
-        let time =
-            if (6..=12).contains(&time.len()) && time.bytes().all(|byte| byte.is_ascii_digit()) {
-                civil::Time::new(
-                    time[..2].parse().ok()?,
-                    time[2..4].parse().ok()?,
-                    time[4..6].parse().ok()?,
-                    0,
-                )
-                .ok()
-            } else {
-                None
-            };
-        let when = When::from_civil(
-            date.to_datetime(time.unwrap_or(civil::Time::MIN)),
-            Offset::UTC,
-        );
-        plausible(when, self.now)
-    }
-
-    /// Decide what to do with every file in the new media directory.
-    ///
-    /// Returns the planned moves (sorted deterministically) along with any
-    /// problems found, which should prevent the plan from being executed.
-    pub fn plan(
-        &self,
-        new_media: &Path,
-        library: &Path,
-        quarantine: &Path,
-    ) -> (Vec<Planned>, Vec<Problem>) {
-        let mut siblings = Siblings::default();
-        let mut decisions: BTreeMap<PathBuf, Effect> = BTreeMap::new();
-        let mut problems = Vec::new();
-
-        let mut files = Vec::new();
-        walk(new_media, &mut files, &mut problems);
-        for path in files {
-            match self.decide(&path, new_media, &mut siblings) {
-                Ok(effect) => {
-                    decisions.insert(path, effect);
-                }
-                Err(problem) => problems.push(problem),
-            }
-        }
-
-        propagate_raw_missing_data(&mut decisions);
-        deduplicate_against_library(
-            &mut decisions,
-            new_media,
-            library,
-            quarantine,
-            &mut problems,
-        );
-        verify_duplicate_chains(&decisions, library, &mut problems);
-        let planned = assign_destinations(decisions, new_media, library, quarantine, &mut problems);
-
-        problems.sort_by_key(|problem| problem.path.display().to_string());
-        (planned, problems)
-    }
+    Ok(match when::select(stem, metadata, mtime, now) {
+        Ok(date) => Effect::Import { date },
+        Err(reason) => Effect::ManualImport { reason },
+    })
 }
 
 fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
@@ -554,7 +355,7 @@ fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
         return Some(Effect::ConfirmTrash);
     }
     // Things inside hidden directories (e.g. Android's DCIM/.thumbnails)
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = relative_to(path, root);
     if relative
         .iter()
         .any(|part| part.to_string_lossy().starts_with('.'))
@@ -569,7 +370,7 @@ fn decide_pixel_duplicate(
     name: &str,
     stem: &str,
     suffix: &str,
-    suffix_lower: &str,
+    kind: Kind,
     siblings: &mut Siblings,
 ) -> Result<Option<Effect>, Problem> {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -586,7 +387,7 @@ fn decide_pixel_duplicate(
         }
 
         // PXL_FOO.RAW-01.MP.COVER~2.jpg -> PXL_FOO.RAW-02.ORIGINAL.dng
-        if JPEG_SUFFIXES.contains(&suffix_lower)
+        if kind == Kind::Jpeg
             && let Some((real_stem, _)) = base.rsplit_once(".RAW-")
         {
             let prefix = format!("{real_stem}.RAW-");
@@ -620,27 +421,6 @@ fn decide_pixel_duplicate(
     }
 
     Ok(None)
-}
-
-fn compare_raw_pair(jpeg: &Path, raw: &Path) -> Result<Effect, Problem> {
-    let jpeg_gps = exif::read(jpeg)
-        .map_err(|error| Problem::new(jpeg, format!("Couldn't read this file: {error}")))?
-        .gps_tags;
-    let raw_gps = exif::read(raw)
-        .map_err(|error| Problem::new(jpeg, format!("Couldn't read {}: {error}", raw.display())))?
-        .gps_tags;
-    let missing = jpeg_gps
-        .difference(&raw_gps)
-        .any(|tag| !IGNORED_MISSING_GPS_TAGS.contains(tag));
-    if missing {
-        Ok(Effect::RawMissingData {
-            raw: raw.to_path_buf(),
-        })
-    } else {
-        Ok(Effect::Duplicated {
-            better: raw.to_path_buf(),
-        })
-    }
 }
 
 /// A RAW whose JPEG has data the RAW is missing goes along with the JPEG.
@@ -844,100 +624,58 @@ fn move_order(path: &Path) -> (Option<&Path>, bool, &OsStr) {
     (path.parent(), is_not_apple_double, name)
 }
 
+/// Collect all regular files below `root` (following `root` itself if it's a
+/// symlink, but reporting any symlinks or special files inside it as problems).
+fn walk_files(root: &Path, problems: &mut Vec<Problem>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root)
+        .follow_root_links(true)
+        .sort_by_file_name()
+    {
+        match entry {
+            Err(error) => {
+                let path = strip_leading_dot(error.path().unwrap_or(root));
+                problems.push(Problem::new(
+                    &path,
+                    format!("Couldn't list this directory: {error}"),
+                ));
+            }
+            Ok(entry) if entry.depth() == 0 => {}
+            Ok(entry) => {
+                let kind = entry.file_type();
+                let path = strip_leading_dot(entry.path());
+                if kind.is_dir() {
+                    // WalkDir descends automatically.
+                } else if kind.is_symlink() {
+                    problems.push(Problem::new(
+                        &path,
+                        "This is a symlink, which we won't import (as we'd move the link, not the file).",
+                    ));
+                } else if kind.is_file() {
+                    files.push(path);
+                } else {
+                    problems.push(Problem::new(&path, "This isn't a regular file."));
+                }
+            }
+        }
+    }
+    files
+}
+
+fn strip_leading_dot(path: &Path) -> PathBuf {
+    path.strip_prefix(".").unwrap_or(path).to_path_buf()
+}
+
+fn join(directory: &Path, name: impl AsRef<Path>) -> PathBuf {
+    if directory.as_os_str().is_empty() || directory == Path::new(".") {
+        name.as_ref().to_path_buf()
+    } else {
+        directory.join(name)
+    }
+}
+
 fn relative_to<'a>(path: &'a Path, root: &Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
-}
-
-/// Collect all regular files below a directory.
-///
-/// Symlinks and special files (FIFOs, sockets, ...) are reported as problems.
-fn walk(directory: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Problem>) {
-    let entries = match fs::read_dir(openable(directory)) {
-        Ok(entries) => entries,
-        Err(error) => {
-            problems.push(Problem::new(
-                directory,
-                format!("Couldn't list this directory: {error}"),
-            ));
-            return;
-        }
-    };
-    let mut children = Vec::new();
-    for entry in entries {
-        match entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?))) {
-            Ok(child) => children.push(child),
-            Err(error) => problems.push(Problem::new(
-                directory,
-                format!("Couldn't list this directory: {error}"),
-            )),
-        }
-    }
-    children.sort_by(|(left, _), (right, _)| left.cmp(right));
-    for (name, kind) in children {
-        let path = join(directory, name);
-        if kind.is_dir() {
-            walk(&path, files, problems);
-        } else if kind.is_symlink() {
-            problems.push(Problem::new(
-                &path,
-                "This is a symlink, which we won't import (as we'd move the link, not the file).",
-            ));
-        } else if kind.is_file() {
-            files.push(path);
-        } else {
-            problems.push(Problem::new(&path, "This isn't a regular file."));
-        }
-    }
-}
-
-fn photo_datetime(exif: &exif::Exif) -> Option<When> {
-    exif_datetime(
-        exif.date_time_original.as_deref(),
-        exif.offset_time_original.as_deref(),
-    )
-}
-
-/// Parse an EXIF `DateTime*` value (plus its optional `OffsetTime*`).
-///
-/// EXIF datetimes look like `2024:01:08 04:37:40`, which is *not* ISO 8601.
-/// When there's no offset, we treat the time as UTC (which is wrong by at most
-/// a day, a discrepancy we tolerate elsewhere).
-fn exif_datetime(value: Option<&str>, offset: Option<&str>) -> Option<When> {
-    fn trim(s: &str) -> &str {
-        s.trim_matches(['\0', ' '])
-    }
-    let naive = civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", trim(value?)).ok()?;
-    let offset = offset
-        .and_then(|offset| parse_offset(trim(offset)))
-        .unwrap_or(Offset::UTC);
-    When::from_civil(naive, offset)
-}
-
-/// Parse an EXIF `OffsetTime*` value, which looks like `+05:00`.
-fn parse_offset(offset: &str) -> Option<Offset> {
-    let bytes = offset.as_bytes();
-    if bytes.len() != 6 || bytes[3] != b':' {
-        return None;
-    }
-    // N.B. work on bytes, as the value may not be ASCII (so slicing the
-    //      string itself could split a character).
-    let digits = |range: std::ops::Range<usize>| -> Option<i32> {
-        bytes[range].iter().try_fold(0, |total, byte| {
-            byte.is_ascii_digit()
-                .then(|| total * 10 + i32::from(byte - b'0'))
-        })
-    };
-    let hours = digits(1..3)?;
-    let minutes = digits(4..6)?;
-    if hours >= 24 || minutes >= 60 {
-        return None;
-    }
-    let seconds = hours * 3600 + minutes * 60;
-    match bytes[0] {
-        b'+' => Offset::from_seconds(seconds).ok(),
-        b'-' => Offset::from_seconds(-seconds).ok(),
-        _ => None,
-    }
 }
 
 /// A key for a path which is equal for paths some filesystems consider equal.
@@ -947,11 +685,6 @@ fn collision_key(path: &Path) -> String {
         .nfc()
         .collect::<String>()
         .to_lowercase()
-}
-
-/// The given datetime, if it's a plausible time for a photo to be taken.
-fn plausible(when: Option<When>, latest: Timestamp) -> Option<When> {
-    when.filter(|when| when.date().year() >= EARLIEST_YEAR && when.instant <= latest)
 }
 
 fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
@@ -991,156 +724,6 @@ fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn at_hms(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> When {
-        let dt = civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap();
-        When::from_civil(dt, Offset::UTC).unwrap()
-    }
-
-    fn at(year: i16, month: i8, day: i8, hour: i8) -> When {
-        at_hms(year, month, day, hour, 0, 0)
-    }
-
-    fn decider() -> Decider {
-        Decider {
-            now: at(2026, 1, 1, 0).instant,
-        }
-    }
-
-    #[test]
-    fn split_suffix_like_python() {
-        assert_eq!(split_suffix("a.jpg"), ("a", ".jpg"));
-        assert_eq!(split_suffix("a.b.jpg"), ("a.b", ".jpg"));
-        assert_eq!(split_suffix(".bashrc"), (".bashrc", ""));
-        assert_eq!(split_suffix("a."), ("a.", ""));
-        assert_eq!(split_suffix("a"), ("a", ""));
-    }
-
-    #[test]
-    fn exif_datetimes() {
-        assert_eq!(
-            exif_datetime(Some("2024:01:08 04:37:40"), None),
-            Some(at_hms(2024, 1, 8, 4, 37, 40)),
-        );
-        let with_offset = exif_datetime(Some("2024:01:08 22:00:00\0"), Some("-05:00")).unwrap();
-        assert_eq!(with_offset.offset, Offset::from_hours(-5).unwrap());
-        assert_eq!(with_offset.instant, at(2024, 1, 9, 3).instant);
-        assert_eq!(exif_datetime(Some("0000:00:00 00:00:00"), None), None);
-        assert_eq!(exif_datetime(Some("2024-01-08T04:37:40"), None), None);
-        assert_eq!(exif_datetime(None, Some("+01:00")), None);
-        // Bogus offsets are ignored.
-        for bad in ["+1:00", "+01:99", "+25:00", "-24:00", "+00:60"] {
-            assert_eq!(
-                exif_datetime(Some("2024:01:08 04:37:40"), Some(bad))
-                    .unwrap()
-                    .offset,
-                Offset::UTC,
-                "{bad:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn non_ascii_offsets_are_ignored() {
-        for offset in [
-            "\u{FFFD}:00",
-            "é0:00",
-            "+0é:00",
-            "+00:é0",
-            "+\u{FFFD}",
-            "+٠٠:٠٠",
-        ] {
-            let parsed = exif_datetime(Some("2024:01:08 04:37:40"), Some(offset)).unwrap();
-            assert_eq!(parsed.offset, Offset::UTC, "{offset:?}");
-        }
-    }
-
-    #[test]
-    fn fuzz_exif_datetimes_do_not_panic() {
-        let mut rng = exif::tests::XorShift(0xDA7E);
-        let date = b"2024:01:08 04:37:40";
-        let offset = b"-05:00";
-        for _ in 0..20_000 {
-            let date = String::from_utf8_lossy(&rng.mutate(date)).into_owned();
-            let offset = String::from_utf8_lossy(&rng.mutate(offset)).into_owned();
-            let _ = exif_datetime(Some(&date), Some(&offset));
-        }
-    }
-
-    #[test]
-    fn filename_datetimes() {
-        let decider = decider();
-        assert_eq!(
-            decider.datetime_from("20240101", "123456789"),
-            Some(at_hms(2024, 1, 1, 12, 34, 56)),
-        );
-        assert_eq!(
-            decider.datetime_from("20240101", "123456789.RAW_02.ORIGINAL"),
-            Some(at_hms(2024, 1, 1, 12, 34, 56)),
-        );
-        assert_eq!(
-            decider.datetime_from("20240101", "123456_1"),
-            Some(at_hms(2024, 1, 1, 12, 34, 56)),
-        );
-        assert_eq!(
-            decider.datetime_from("20240101", "WA0001"),
-            Some(at(2024, 1, 1, 0))
-        );
-        assert_eq!(
-            decider.datetime_from("20240101", "996199"),
-            Some(at(2024, 1, 1, 0))
-        );
-        assert_eq!(decider.datetime_from("20231301", "123456789"), None);
-        assert_eq!(decider.datetime_from("19800101", "123456789"), None);
-        assert_eq!(decider.datetime_from("20990101", "123456789"), None);
-        assert_eq!(decider.datetime_from("2024010", "123456789"), None);
-    }
-
-    #[test]
-    fn date_selection() {
-        let decider = decider();
-        // Path is earliest, so trusted even though metadata disagrees.
-        assert_eq!(
-            decider.if_dates_match(
-                "PXL_20240101_120000000",
-                Some(at(2024, 3, 1, 12)),
-                Some(at(2025, 12, 31, 0)),
-            ),
-            Effect::Import {
-                date: at(2024, 1, 1, 12)
-            },
-        );
-        // Metadata earlier than the path by more than a day disagrees.
-        assert!(matches!(
-            decider.if_dates_match(
-                "PXL_20240301_120000000",
-                Some(at(2024, 1, 1, 12)),
-                Some(at(2025, 12, 31, 0)),
-            ),
-            Effect::ManualImport { reason: Some(_) },
-        ));
-        // Close enough uses the earliest.
-        assert_eq!(
-            decider.if_dates_match(
-                "DSC_0001",
-                Some(at(2024, 1, 2, 1)),
-                Some(at(2024, 1, 1, 23))
-            ),
-            Effect::Import {
-                date: at(2024, 1, 1, 23)
-            },
-        );
-        // No dates at all.
-        assert_eq!(
-            decider.if_dates_match("DSC_0001", None, Some(at(2025, 12, 31, 0))),
-            Effect::ManualImport { reason: None }
-        );
-        // Numeric names are always manual.
-        assert_eq!(
-            decider.if_dates_match("12345", Some(at(2024, 1, 1, 0)), Some(at(2024, 1, 1, 0))),
-            Effect::ManualImport { reason: None }
-        );
-    }
 
     #[test]
     fn duplicate_chain_verification() {

@@ -11,12 +11,13 @@ use common::{
 #[test]
 fn cull_only_trashes_known_junk() {
     let workspace = Workspace::new();
-    let new = workspace.new_media();
-    photo().jpeg(new.join(format!("{PXL}.jpg")));
-    photo().jpeg(new.join(format!("{PXL}~2.jpg")));
-    photo().mtime(recently()).jpeg(new.join("DSC_0001.jpg"));
-    photo().jpeg(new.join(".hidden.jpg"));
-    junk(new.join("sub/.DS_Store"));
+    photo().jpeg(workspace.new_file(format!("{PXL}.jpg")));
+    photo().jpeg(workspace.new_file(format!("{PXL}~2.jpg")));
+    photo()
+        .mtime(recently())
+        .jpeg(workspace.new_file("DSC_0001.jpg"));
+    photo().jpeg(workspace.new_file(".hidden.jpg"));
+    junk(workspace.new_file("sub/.DS_Store"));
     let before = workspace.snapshot();
 
     let output = workspace.cull(Success);
@@ -50,10 +51,10 @@ fn cull_only_trashes_known_junk() {
 #[test]
 fn cull_trashes_already_imported_files() {
     let workspace = Workspace::new();
-    let source = workspace.new_media().join(format!("{PXL}.jpg"));
+    let source = workspace.new_file(format!("{PXL}.jpg"));
     photo().jpeg(&source);
     workspace.import(Success);
-    let imported = workspace.library().join(format!("2024/01/01/{PXL}.jpg"));
+    let imported = workspace.lib_file(format!("2024/01/01/{PXL}.jpg"));
     std::fs::copy(&imported, &source).unwrap();
 
     workspace.cull(Success);
@@ -68,7 +69,7 @@ fn cull_trashes_already_imported_files() {
 #[test]
 fn cull_with_nothing_to_do_creates_nothing() {
     let workspace = Workspace::new();
-    photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
+    photo().jpeg(workspace.new_file(format!("{PXL}.jpg")));
     let before = workspace.state();
 
     workspace.cull(Success);
@@ -79,8 +80,8 @@ fn cull_with_nothing_to_do_creates_nothing() {
 #[test]
 fn cull_dry_run() {
     let workspace = Workspace::new();
-    photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
-    let tilde = photo().jpeg(workspace.new_media().join(format!("{PXL}~2.jpg")));
+    photo().jpeg(workspace.new_file(format!("{PXL}.jpg")));
+    let tilde = photo().jpeg(workspace.new_file(format!("{PXL}~2.jpg")));
     let before = workspace.state();
 
     let output = workspace.cull_with(Success, &["--dry-run"]);
@@ -99,8 +100,8 @@ fn cull_dry_run() {
 #[test]
 fn cull_refuses_if_anything_is_confusing() {
     let workspace = Workspace::new();
-    junk(workspace.new_media().join(".DS_Store"));
-    junk(workspace.new_media().join("notes.txt"));
+    junk(workspace.new_file(".DS_Store"));
+    junk(workspace.new_file("notes.txt"));
     let before = workspace.state();
 
     let output = workspace.cull(Failure);
@@ -112,12 +113,10 @@ fn cull_refuses_if_anything_is_confusing() {
 #[test]
 fn cull_does_not_trash_raw_missing_data_pair() {
     let workspace = Workspace::new();
-    let cover = format!("{PXL}.RAW-01.MP.COVER.jpg");
-    let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
     photo()
         .gps(40.7, -74.0)
-        .jpeg(workspace.new_media().join(&cover));
-    photo().dng(workspace.new_media().join(&original));
+        .jpeg(workspace.new_file(format!("{PXL}.RAW-01.MP.COVER.jpg")));
+    photo().dng(workspace.new_file(format!("{PXL}.RAW-02.ORIGINAL.dng")));
     let before = workspace.state();
 
     workspace.cull(Success);
@@ -128,16 +127,8 @@ fn cull_does_not_trash_raw_missing_data_pair() {
 #[test]
 fn raw_finds_the_raw() {
     let workspace = Workspace::new();
-    let jpeg = photo().jpeg(
-        workspace
-            .new_media()
-            .join(format!("{PXL}.RAW-01.MP.COVER.jpg")),
-    );
-    let raw = photo().dng(
-        workspace
-            .new_media()
-            .join(format!("{PXL}.RAW-02.ORIGINAL.dng")),
-    );
+    let jpeg = photo().jpeg(workspace.new_file(format!("{PXL}.RAW-01.MP.COVER.jpg")));
+    let raw = photo().dng(workspace.new_file(format!("{PXL}.RAW-02.ORIGINAL.dng")));
 
     let output = workspace.run(Success, [Path::new("raw"), &jpeg]);
 
@@ -147,8 +138,8 @@ fn raw_finds_the_raw() {
 #[test]
 fn raw_uppercase() {
     let workspace = Workspace::new();
-    let jpeg = photo().jpeg(workspace.new_media().join(format!("{PXL}.JPG")));
-    let raw = photo().dng(workspace.new_media().join(format!("{PXL}.DNG")));
+    let jpeg = photo().jpeg(workspace.new_file(format!("{PXL}.JPG")));
+    let raw = photo().dng(workspace.new_file(format!("{PXL}.DNG")));
 
     let output = workspace.run(Success, [Path::new("raw"), &jpeg]);
 
@@ -158,8 +149,8 @@ fn raw_uppercase() {
 #[test]
 fn raw_relative_path() {
     let workspace = Workspace::new();
-    photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
-    photo().dng(workspace.new_media().join(format!("{PXL}.dng")));
+    photo().jpeg(workspace.new_file(format!("{PXL}.jpg")));
+    photo().dng(workspace.new_file(format!("{PXL}.dng")));
 
     let output = workspace.run(Success, ["raw".to_owned(), format!("new/{PXL}.jpg")]);
 
@@ -170,8 +161,8 @@ fn raw_relative_path() {
 #[test]
 fn raw_missing() {
     let workspace = Workspace::new();
-    let jpeg = photo().jpeg(workspace.new_media().join("DSC_1.jpg"));
-    photo().dng(workspace.new_media().join("DSC_10.dng"));
+    let jpeg = photo().jpeg(workspace.new_file("DSC_1.jpg"));
+    photo().dng(workspace.new_file("DSC_10.dng"));
 
     let output = workspace.run(Failure, [Path::new("raw"), &jpeg]);
 
@@ -182,7 +173,7 @@ fn raw_missing() {
 #[test]
 fn raw_not_a_jpeg() {
     let workspace = Workspace::new();
-    let raw = photo().dng(workspace.new_media().join(format!("{PXL}.dng")));
+    let raw = photo().dng(workspace.new_file(format!("{PXL}.dng")));
 
     let output = workspace.run(Failure, [Path::new("raw"), &raw]);
 
@@ -192,13 +183,9 @@ fn raw_not_a_jpeg() {
 #[test]
 fn raw_multiple_raws() {
     let workspace = Workspace::new();
-    let jpeg = photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
-    photo().dng(workspace.new_media().join(format!("{PXL}.dng")));
-    photo().dng(
-        workspace
-            .new_media()
-            .join(format!("{PXL}.RAW-02.ORIGINAL.dng")),
-    );
+    let jpeg = photo().jpeg(workspace.new_file(format!("{PXL}.jpg")));
+    photo().dng(workspace.new_file(format!("{PXL}.dng")));
+    photo().dng(workspace.new_file(format!("{PXL}.RAW-02.ORIGINAL.dng")));
 
     let output = workspace.run(Failure, [Path::new("raw"), &jpeg]);
 
@@ -209,8 +196,8 @@ fn raw_multiple_raws() {
 #[test]
 fn raw_dotfile_jpeg_does_not_match_other_dotfile_raws() {
     let workspace = Workspace::new();
-    let jpeg = photo().jpeg(workspace.new_media().join(".foo.jpg"));
-    photo().dng(workspace.new_media().join(".bar.dng"));
+    let jpeg = photo().jpeg(workspace.new_file(".foo.jpg"));
+    photo().dng(workspace.new_file(".bar.dng"));
 
     let output = workspace.run(Failure, [Path::new("raw"), &jpeg]);
 
@@ -221,7 +208,7 @@ fn raw_dotfile_jpeg_does_not_match_other_dotfile_raws() {
 #[test]
 fn raw_directory_refuses() {
     let workspace = Workspace::new();
-    let dir = workspace.new_media().join(format!("{PXL}.jpg"));
+    let dir = workspace.new_file(format!("{PXL}.jpg"));
     std::fs::create_dir(&dir).unwrap();
 
     let output = workspace.run(Failure, [Path::new("raw"), &dir]);
@@ -233,9 +220,6 @@ fn raw_directory_refuses() {
 #[test]
 fn raw_nonexistent_file() {
     let workspace = Workspace::new();
-    let output = workspace.run(
-        Failure,
-        [Path::new("raw"), &workspace.new_media().join("nope.jpg")],
-    );
+    let output = workspace.run(Failure, [Path::new("raw"), &workspace.new_file("nope.jpg")]);
     assert_eq!(stdout(&output), "");
 }

@@ -560,12 +560,49 @@ impl Workspace {
         self.root().join("new")
     }
 
+    pub fn new_file(&self, relative: impl AsRef<Path>) -> PathBuf {
+        self.new_media().join(relative)
+    }
+
     pub fn library(&self) -> PathBuf {
         self.root().join("library")
     }
 
+    pub fn lib_file(&self, relative: impl AsRef<Path>) -> PathBuf {
+        self.library().join(relative)
+    }
+
     pub fn quarantine(&self) -> PathBuf {
         self.root().join("quarantine")
+    }
+
+    /// Run `import`, asserting it succeeds, empties `new_media`, and places
+    /// the expected files in `library` and `quarantine`.
+    pub fn assert_import(&self, library: &[(&str, &str)], quarantine: &[(&str, &str)]) -> Output {
+        let before = self.snapshot();
+        let output = self.import(Success);
+        assert_eq!(
+            self.state(),
+            State {
+                new: Tree::new(),
+                library: moved(&before, library),
+                quarantine: moved(&before, quarantine),
+            },
+        );
+        output
+    }
+
+    /// Run `import`, asserting it fails with `needle` in stderr and touches
+    /// nothing on disk.
+    pub fn assert_import_refuses(&self, needle: &str) {
+        let before = self.state();
+        let output = self.import(Failure);
+        assert!(
+            stderr(&output).contains(needle),
+            "{needle:?} not in:\n{}",
+            stderr(&output),
+        );
+        assert_eq!(self.state(), before);
     }
 
     /// Run the CLI (in the workspace), checking it succeeds or fails.

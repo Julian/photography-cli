@@ -1,9 +1,11 @@
 //! A command line tool for importing to and managing a photography library.
 
 mod exif;
+mod media;
 mod mover;
 mod mp4;
 mod plan;
+mod when;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -16,7 +18,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use jiff::Timestamp;
 
 use crate::mover::{INTERRUPTED, MoveError};
-use crate::plan::{Decider, Effect, Planned, Siblings};
+use crate::plan::{Effect, Plan, Siblings};
 
 /// Manage photos and my photography library.
 #[derive(Debug, Parser)]
@@ -100,11 +102,7 @@ fn normalized(path: &Path) -> PathBuf {
 /// Resolve a path that may not exist yet by canonicalizing its nearest
 /// existing ancestor and re-attaching the remaining components.
 fn resolve_path(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
+    let absolute = std::path::absolute(path)?;
     let mut tail = Vec::new();
     let mut current = absolute.as_path();
     while !current.exists() {
@@ -131,7 +129,7 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
         .exit()
 }
 
-fn existing_path(path: &Path, what: &str) -> PathBuf {
+fn require_existing(path: &Path, what: &str, expect_dir: bool) -> PathBuf {
     let path = normalized(path);
     if path.as_os_str().is_empty() {
         usage_error(format!(
@@ -144,32 +142,38 @@ fn existing_path(path: &Path, what: &str) -> PathBuf {
             path.display()
         ));
     }
-    path
-}
-
-fn existing_file(path: &Path, what: &str) -> PathBuf {
-    let path = existing_path(path, what);
-    if !path.is_file() {
+    let ok = if expect_dir {
+        path.is_dir()
+    } else {
+        path.is_file()
+    };
+    if !ok {
+        let expected = if expect_dir { "directory" } else { "file" };
         usage_error(format!(
-            "Invalid value for '{what}': {} is not a file.",
+            "Invalid value for '{what}': {} is not a {expected}.",
             path.display()
         ));
     }
     path
 }
 
-fn existing_directory(path: &Path, what: &str) -> PathBuf {
-    let path = existing_path(path, what);
-    if !path.is_dir() {
+fn reject_inside(
+    child: &Path,
+    child_display: &Path,
+    what: &str,
+    parent: &Path,
+    parent_display: &Path,
+) {
+    if child.starts_with(parent) {
         usage_error(format!(
-            "Invalid value for '{what}': {} is not a directory.",
-            path.display()
+            "Invalid value for '{what}': {} is inside {}!",
+            child_display.display(),
+            parent_display.display(),
         ));
     }
-    path
 }
 
-/// Whether we've started moving files (after which Ctrl-C finishes up).
+/// Whether we've started moving files (after which Ctrl-C stops cleanly).
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
@@ -186,9 +190,9 @@ fn main() -> ExitCode {
     });
 
     match Cli::parse().command {
-        Command::Raw { jpeg } => raw(&existing_file(&jpeg, "JPEG")),
-        Command::Import(arguments) => run(&arguments, |_| true),
-        Command::Cull(arguments) => run(&arguments, Effect::trashes),
+        Command::Raw { jpeg } => raw(&require_existing(&jpeg, "JPEG", false)),
+        Command::Import(arguments) => run(&arguments, false),
+        Command::Cull(arguments) => run(&arguments, true),
     }
 }
 
@@ -209,9 +213,9 @@ fn raw(jpeg: &Path) -> ExitCode {
     }
 }
 
-fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
-    let new_media = existing_directory(&arguments.new_media, "NEW_MEDIA");
-    let library = existing_directory(&arguments.library, "LIBRARY");
+fn run(arguments: &Arguments, only_trash: bool) -> ExitCode {
+    let new_media = require_existing(&arguments.new_media, "NEW_MEDIA", true);
+    let library = require_existing(&arguments.library, "LIBRARY", true);
     let quarantine = normalized(&arguments.quarantine);
 
     if quarantine.as_os_str().is_empty() {
@@ -223,61 +227,48 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
             quarantine.display(),
         ));
     }
-    if let (Ok(canonical_library), Ok(canonical_new)) =
-        (library.canonicalize(), new_media.canonicalize())
-    {
-        if canonical_library.starts_with(&canonical_new) {
-            usage_error(format!(
-                "Invalid value for 'LIBRARY': {} is inside {}!",
-                library.display(),
-                new_media.display(),
-            ));
-        }
-        if canonical_new.starts_with(&canonical_library) {
-            usage_error(format!(
-                "Invalid value for 'NEW_MEDIA': {} is inside {}!",
-                new_media.display(),
-                library.display(),
-            ));
-        }
-        if let Ok(resolved_quarantine) = resolve_path(&quarantine) {
-            if resolved_quarantine.starts_with(&canonical_new) {
-                usage_error(format!(
-                    "Invalid value for '--quarantine-into': {} is inside {}!",
-                    quarantine.display(),
-                    new_media.display(),
-                ));
-            }
-            if resolved_quarantine.starts_with(&canonical_library) {
-                usage_error(format!(
-                    "Invalid value for '--quarantine-into': {} is inside {}!",
-                    quarantine.display(),
-                    library.display(),
-                ));
-            }
+    if let (Ok(canon_lib), Ok(canon_new)) = (library.canonicalize(), new_media.canonicalize()) {
+        reject_inside(&canon_lib, &library, "LIBRARY", &canon_new, &new_media);
+        reject_inside(&canon_new, &new_media, "NEW_MEDIA", &canon_lib, &library);
+        if let Ok(canon_q) = resolve_path(&quarantine) {
+            reject_inside(
+                &canon_q,
+                &quarantine,
+                "--quarantine-into",
+                &canon_new,
+                &new_media,
+            );
+            reject_inside(
+                &canon_q,
+                &quarantine,
+                "--quarantine-into",
+                &canon_lib,
+                &library,
+            );
         }
     }
 
-    let decider = Decider {
-        now: Timestamp::now(),
+    let plan = match Plan::build(&new_media, &library, &quarantine, Timestamp::now()) {
+        Ok(plan) => {
+            if only_trash {
+                plan.only_trash()
+            } else {
+                plan
+            }
+        }
+        Err(problems) => {
+            for problem in &problems {
+                eprintln!("error: {problem}");
+            }
+            eprintln!(
+                "Refusing to move anything, as {} file(s) need attention.",
+                problems.len(),
+            );
+            return ExitCode::FAILURE;
+        }
     };
-    let (planned, problems) = decider.plan(&new_media, &library, &quarantine);
-    if !problems.is_empty() {
-        for problem in &problems {
-            eprintln!("error: {problem}");
-        }
-        eprintln!(
-            "Refusing to move anything, as {} file(s) need attention.",
-            problems.len(),
-        );
-        return ExitCode::FAILURE;
-    }
 
-    let selected: Vec<Planned> = planned
-        .into_iter()
-        .filter(|each| select(&each.effect))
-        .collect();
-    for each in &selected {
+    for each in plan.moves() {
         if let Effect::ManualImport {
             reason: Some(reason),
         } = &each.effect
@@ -285,17 +276,17 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
             eprintln!("note: {}: {reason}", each.source.display());
         }
     }
-    execute(&selected, arguments.dry_run)
+    execute(&plan, arguments.dry_run)
 }
 
-fn execute(planned: &[Planned], dry_run: bool) -> ExitCode {
+fn execute(plan: &Plan, dry_run: bool) -> ExitCode {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stdout = io::stdout().lock();
     let mut result = ExitCode::SUCCESS;
     if !dry_run {
         EXECUTING.store(true, Ordering::SeqCst);
     }
-    for each in planned {
+    for each in plan.moves() {
         if INTERRUPTED.load(Ordering::SeqCst) {
             result = ExitCode::from(130);
             break;

@@ -22,6 +22,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 same-file = "1.0"
 unicode-normalization = "0.1.24"
 uuid = { version = "1.18", default-features = false }
+walkdir = "3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

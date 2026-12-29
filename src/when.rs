@@ -1,0 +1,342 @@
+//! Timestamps, EXIF/filename date parsing, and choosing a file's date.
+
+use std::fmt;
+
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil};
+
+/// The earliest year we assume we'll ever see a photo from.
+const EARLIEST_YEAR: i16 = 1989;
+
+/// File modification times newer than this long ago are assumed to be the
+/// time some broken filesystem copied the file, rather than when it was taken.
+const MTIME_TRUST_WINDOW: SignedDuration = SignedDuration::from_hours(72);
+
+/// How far apart the different dates we find for a file can be before we
+/// consider them to disagree (and therefore need a human to look).
+///
+/// We allow for 24 hours of difference because we're not always sure about
+/// time zones, and somewhere has probably introduced naive datetimes.
+const DATE_TOLERANCE: SignedDuration = SignedDuration::from_hours(24);
+
+/// A point in time together with the UTC offset it was recorded in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct When {
+    instant: Timestamp,
+    offset: Offset,
+}
+
+impl When {
+    pub const fn utc(instant: Timestamp) -> Self {
+        Self {
+            instant,
+            offset: Offset::UTC,
+        }
+    }
+
+    pub fn from_civil(datetime: civil::DateTime, offset: Offset) -> Option<Self> {
+        offset
+            .to_timestamp(datetime)
+            .ok()
+            .map(|instant| Self { instant, offset })
+    }
+
+    pub const fn instant(self) -> Timestamp {
+        self.instant
+    }
+
+    pub fn date(self) -> civil::Date {
+        self.offset.to_datetime(self.instant).date()
+    }
+}
+
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.instant.display_with_offset(self.offset))
+    }
+}
+
+/// The dates we found for a file, when they disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disagreement {
+    pub path: Option<When>,
+    pub metadata: Option<When>,
+    pub mtime: Option<When>,
+}
+
+impl fmt::Display for Disagreement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let show =
+            |when: Option<When>| when.map_or_else(|| "-".to_owned(), |when| when.to_string());
+        write!(
+            f,
+            "dates disagree (path: {}, metadata: {}, mtime: {})",
+            show(self.path),
+            show(self.metadata),
+            show(self.mtime),
+        )
+    }
+}
+
+/// Parse an EXIF `DateTime*` value (plus its optional `OffsetTime*`).
+///
+/// EXIF datetimes look like `2024:01:08 04:37:40`, which is *not* ISO 8601.
+/// When there's no offset, we treat the time as UTC (which is wrong by at most
+/// a day, a discrepancy we tolerate elsewhere).
+pub fn parse_exif(value: &str, offset: Option<&str>) -> Option<When> {
+    fn trim(s: &str) -> &str {
+        s.trim_matches(['\0', ' '])
+    }
+    let naive = civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", trim(value)).ok()?;
+    let offset = offset
+        .and_then(|offset| parse_offset(trim(offset)))
+        .unwrap_or(Offset::UTC);
+    When::from_civil(naive, offset)
+}
+
+/// Parse an EXIF `OffsetTime*` value, which looks like `+05:00`.
+fn parse_offset(offset: &str) -> Option<Offset> {
+    let bytes = offset.as_bytes();
+    if bytes.len() != 6 || bytes[3] != b':' {
+        return None;
+    }
+    // N.B. work on bytes, as the value may not be ASCII (so slicing the
+    //      string itself could split a character).
+    let digits = |range: std::ops::Range<usize>| -> Option<i32> {
+        bytes[range].iter().try_fold(0, |total, byte| {
+            byte.is_ascii_digit()
+                .then(|| total * 10 + i32::from(byte - b'0'))
+        })
+    };
+    let hours = digits(1..3)?;
+    let minutes = digits(4..6)?;
+    if hours >= 24 || minutes >= 60 {
+        return None;
+    }
+    let seconds = hours * 3600 + minutes * 60;
+    match bytes[0] {
+        b'+' => Offset::from_seconds(seconds).ok(),
+        b'-' => Offset::from_seconds(-seconds).ok(),
+        _ => None,
+    }
+}
+
+/// Parse a datetime out of a `PXL_`/`IMG_`/`VID_` filename's date/time parts.
+fn parse_filename(ymd: &str, time_and_rest: &str, now: Timestamp) -> Option<When> {
+    if ymd.len() != 8 || !ymd.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let date = civil::Date::strptime("%Y%m%d", ymd).ok()?;
+    let time = time_and_rest.split(['.', '_']).next().unwrap_or_default();
+    let time = ((6..=12).contains(&time.len()) && time.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| civil::Time::strptime("%H%M%S", &time[..6]).ok())
+        .flatten()
+        .unwrap_or(civil::Time::MIN);
+    plausible(When::from_civil(date.to_datetime(time), Offset::UTC), now)
+}
+
+/// The given datetime, if it's a plausible time for a photo to be taken.
+fn plausible(when: Option<When>, latest: Timestamp) -> Option<When> {
+    when.filter(|when| when.date().year() >= EARLIEST_YEAR && when.instant() <= latest)
+}
+
+/// Choose a file's date from its filename, metadata, and mtime.
+///
+/// Returns `Ok(date)` if the dates agree (or we trust the filename), `Err(None)`
+/// if there are no usable dates or the filename is numeric/UUID, or
+/// `Err(Some(disagreement))` if the dates disagree by more than a day.
+pub fn select(
+    stem: &str,
+    metadata: Option<When>,
+    mtime: Option<When>,
+    now: Timestamp,
+) -> Result<When, Option<Disagreement>> {
+    // If the mtime is in the past few days (or in the future), ignore it,
+    // as probably we have media whose mtime has been lost and set to when
+    // we copied the files from whatever broken filesystem they came from.
+    let from_mtime = plausible(mtime, now - MTIME_TRUST_WINDOW);
+
+    let mut from_path = None;
+    let normalized = stem.replace('-', "_");
+    let parts: Vec<&str> = normalized.splitn(3, '_').collect();
+    match parts.as_slice() {
+        [prefix, ymd, rest] if matches!(*prefix, "PXL" | "IMG" | "VID") => {
+            from_path = parse_filename(ymd, rest, now);
+        }
+        _ if stem.starts_with(|c: char| c.is_ascii_digit())
+            || uuid::Uuid::try_parse(stem).is_ok() =>
+        {
+            return Err(None);
+        }
+        // Some naming scheme we don't (yet?) know how to parse, e.g.
+        // DSC_1234.JPG, so rely on the other dates we've got.
+        _ => {}
+    }
+
+    let from_metadata = plausible(metadata, now);
+
+    // Sorting is stable, so on same-instant ties we prefer path, then metadata.
+    let mut dates: Vec<When> = [from_path, from_metadata, from_mtime]
+        .into_iter()
+        .flatten()
+        .collect();
+    dates.sort_by_key(|when| when.instant());
+    match dates.as_slice() {
+        [] => Err(None),
+        [date] => Ok(*date),
+        [earliest, .., latest] => {
+            // Trust path dates a lot
+            if from_path.is_some_and(|path| earliest.instant() == path.instant()) {
+                Ok(*earliest)
+            } else if latest.instant().duration_since(earliest.instant()) > DATE_TOLERANCE {
+                Err(Some(Disagreement {
+                    path: from_path,
+                    metadata: from_metadata,
+                    mtime: from_mtime,
+                }))
+            } else {
+                Ok(*earliest)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at_hms(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> When {
+        let dt = civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap();
+        When::from_civil(dt, Offset::UTC).unwrap()
+    }
+
+    fn at(year: i16, month: i8, day: i8, hour: i8) -> When {
+        at_hms(year, month, day, hour, 0, 0)
+    }
+
+    #[test]
+    fn exif_datetimes() {
+        assert_eq!(
+            parse_exif("2024:01:08 04:37:40", None),
+            Some(at_hms(2024, 1, 8, 4, 37, 40)),
+        );
+        let with_offset = parse_exif("2024:01:08 22:00:00\0", Some("-05:00")).unwrap();
+        assert_eq!(with_offset.offset, Offset::from_hours(-5).unwrap());
+        assert_eq!(with_offset.instant(), at(2024, 1, 9, 3).instant());
+        assert_eq!(parse_exif("0000:00:00 00:00:00", None), None);
+        assert_eq!(parse_exif("2024-01-08T04:37:40", None), None);
+        for bad in ["+1:00", "+01:99", "+25:00", "-24:00", "+00:60"] {
+            assert_eq!(
+                parse_exif("2024:01:08 04:37:40", Some(bad)).unwrap().offset,
+                Offset::UTC,
+                "{bad:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_offsets_are_ignored() {
+        for offset in [
+            "\u{FFFD}:00",
+            "é0:00",
+            "+0é:00",
+            "+00:é0",
+            "+\u{FFFD}",
+            "+٠٠:٠٠",
+        ] {
+            let parsed = parse_exif("2024:01:08 04:37:40", Some(offset)).unwrap();
+            assert_eq!(parsed.offset, Offset::UTC, "{offset:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_exif_datetimes_do_not_panic() {
+        let mut rng = crate::exif::tests::XorShift(0xDA7E);
+        let date = b"2024:01:08 04:37:40";
+        let offset = b"-05:00";
+        for _ in 0..20_000 {
+            let date = String::from_utf8_lossy(&rng.mutate(date)).into_owned();
+            let offset = String::from_utf8_lossy(&rng.mutate(offset)).into_owned();
+            let _ = parse_exif(&date, Some(&offset));
+        }
+    }
+
+    #[test]
+    fn filename_datetimes() {
+        let now = at(2026, 1, 1, 0).instant();
+        assert_eq!(
+            parse_filename("20240101", "123456789", now),
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
+        );
+        assert_eq!(
+            parse_filename("20240101", "123456789.RAW_02.ORIGINAL", now),
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
+        );
+        assert_eq!(
+            parse_filename("20240101", "123456_1", now),
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
+        );
+        assert_eq!(
+            parse_filename("20240101", "WA0001", now),
+            Some(at(2024, 1, 1, 0))
+        );
+        assert_eq!(
+            parse_filename("20240101", "996199", now),
+            Some(at(2024, 1, 1, 0))
+        );
+        assert_eq!(parse_filename("20231301", "123456789", now), None);
+        assert_eq!(parse_filename("19800101", "123456789", now), None);
+        assert_eq!(parse_filename("20990101", "123456789", now), None);
+        assert_eq!(parse_filename("2024010", "123456789", now), None);
+    }
+
+    #[test]
+    fn date_selection() {
+        let now = at(2026, 1, 1, 0).instant();
+        // Path is earliest, so trusted even though metadata disagrees.
+        assert_eq!(
+            select(
+                "PXL_20240101_120000000",
+                Some(at(2024, 3, 1, 12)),
+                Some(at(2025, 12, 31, 0)),
+                now,
+            ),
+            Ok(at(2024, 1, 1, 12)),
+        );
+        // Metadata earlier than the path by more than a day disagrees.
+        assert!(matches!(
+            select(
+                "PXL_20240301_120000000",
+                Some(at(2024, 1, 1, 12)),
+                Some(at(2025, 12, 31, 0)),
+                now,
+            ),
+            Err(Some(_)),
+        ));
+        // Close enough uses the earliest.
+        assert_eq!(
+            select(
+                "DSC_0001",
+                Some(at(2024, 1, 2, 1)),
+                Some(at(2024, 1, 1, 23)),
+                now,
+            ),
+            Ok(at(2024, 1, 1, 23)),
+        );
+        // No dates at all.
+        assert_eq!(
+            select("DSC_0001", None, Some(at(2025, 12, 31, 0)), now),
+            Err(None)
+        );
+        // Numeric names are always manual.
+        assert_eq!(
+            select(
+                "12345",
+                Some(at(2024, 1, 1, 0)),
+                Some(at(2024, 1, 1, 0)),
+                now,
+            ),
+            Err(None)
+        );
+    }
+}
