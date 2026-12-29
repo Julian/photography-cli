@@ -20,18 +20,37 @@ pub fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<D
     let Some((moov_start, moov_end)) = find_box(reader, *b"moov", 0, end)? else {
         return Ok(None);
     };
-    let Some((mvhd_start, _)) = find_box(reader, *b"mvhd", moov_start, moov_end)? else {
+    let Some((mvhd_start, mvhd_end)) = find_box(reader, *b"mvhd", moov_start, moov_end)? else {
         return Ok(None);
     };
+    let mvhd_len = mvhd_end - mvhd_start;
+    if mvhd_len < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated mvhd box",
+        ));
+    }
 
     reader.seek(SeekFrom::Start(mvhd_start))?;
     let mut version_and_flags = [0u8; 4];
     reader.read_exact(&mut version_and_flags)?;
     let seconds = if version_and_flags[0] == 1 {
+        if mvhd_len < 12 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated mvhd box",
+            ));
+        }
         let mut bytes = [0u8; 8];
         reader.read_exact(&mut bytes)?;
         u64::from_be_bytes(bytes)
     } else {
+        if mvhd_len < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated mvhd box",
+            ));
+        }
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes)?;
         u64::from(u32::from_be_bytes(bytes))
@@ -180,6 +199,16 @@ mod tests {
         for _ in 0..20_000 {
             let _ = creation_time_from(&mut Cursor::new(rng.mutate(&valid)));
         }
+    }
+
+    #[test]
+    fn truncated_mvhd() {
+        let mut data = boxed(*b"ftyp", b"isom\0\0\x02\0");
+        // mvhd claims 6 bytes payload (too short for v0 creation_time), followed by another box.
+        let mut moov = boxed(*b"mvhd", &[0, 0, 0, 0, 1, 2]);
+        moov.extend(boxed(*b"free", &[0; 16]));
+        data.extend(boxed(*b"moov", &moov));
+        assert!(creation_time_from(&mut Cursor::new(data)).is_err());
     }
 
     #[test]

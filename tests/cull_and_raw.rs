@@ -5,15 +5,8 @@ mod common;
 use std::path::Path;
 
 use common::{
-    Failure, PXL, State, Success, Tree, Workspace, junk, of, photo, recently, stderr, stdout,
+    Failure, PXL, State, Success, Tree, Workspace, junk, moved, photo, recently, stderr, stdout,
 };
-
-fn moved(snapshot: &Tree, moves: &[(&str, &str)]) -> Tree {
-    moves
-        .iter()
-        .map(|(from, to)| ((*to).to_owned(), of(snapshot, from)))
-        .collect()
-}
 
 #[test]
 fn cull_only_trashes_known_junk() {

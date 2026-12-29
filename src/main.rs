@@ -124,6 +124,8 @@ fn existing_directory(path: &Path, what: &str) -> PathBuf {
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
+    // N.B. `ctrlc` runs this closure on a dedicated thread (not inside a
+    //      signal handler), so stderr I/O and `exit` are safe here.
     let _ = ctrlc::set_handler(|| {
         if !EXECUTING.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
             std::process::exit(130);

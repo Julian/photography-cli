@@ -4,7 +4,6 @@
 //! deliberately don't use any of the implementation's code.
 
 #![allow(dead_code)] // not every test file uses every helper
-#![allow(clippy::unused_self, clippy::unnecessary_wraps)] // for API uniformity
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -263,13 +262,9 @@ impl Photo {
         gps
     }
 
-    fn description(&self) -> Ifd {
-        Ifd::from([(270, ascii(format!("photography test file {}", unique())))])
-    }
-
     /// Write a tiny JPEG with this metadata.
     pub fn jpeg(&self, path: impl AsRef<Path>) -> PathBuf {
-        let exif = tiff(self.description(), &self.exif(), &self.gps_ifd(), &[]);
+        let exif = tiff(description(), &self.exif(), &self.gps_ifd(), &[]);
         let mut segment = b"Exif\0\0".to_vec();
         segment.extend(exif);
         let mut data = JPEG[..JPEG_EXIF_AT].to_vec();
@@ -282,7 +277,7 @@ impl Photo {
 
     /// Write a tiny (1x1, uncompressed, grayscale) DNG with this metadata.
     pub fn dng(&self, path: impl AsRef<Path>) -> PathBuf {
-        let mut ifd0 = self.description();
+        let mut ifd0 = description();
         ifd0.insert(254, Value::Long(vec![0])); // NewSubfileType
         ifd0.insert(256, Value::Short(vec![1])); // ImageWidth
         ifd0.insert(257, Value::Short(vec![1])); // ImageLength
@@ -296,6 +291,10 @@ impl Photo {
         let data = tiff(ifd0, &self.exif(), &self.gps_ifd(), &[0x80]);
         write(path.as_ref(), &data, self.mtime)
     }
+}
+
+fn description() -> Ifd {
+    Ifd::from([(270, ascii(format!("photography test file {}", unique())))])
 }
 
 /// A complete 1x1 (purple) baseline JPEG, without any EXIF data.
@@ -574,29 +573,7 @@ impl Workspace {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        self.run_in(self.root(), expect, args)
-    }
-
-    /// Run the CLI in some directory, checking it succeeds or fails.
-    pub fn run_in<I, S>(&self, directory: &Path, expect: Expect, args: I) -> Output
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        let output = Command::new(env!("CARGO_BIN_EXE_photography"))
-            .args(args)
-            .current_dir(directory)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.success(),
-            expect == Success,
-            "unexpected exit status {:?}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        output
+        run_in(self.root(), expect, args)
     }
 
     fn command(&self, command: &str, expect: Expect, extra: &[&str]) -> Output {
@@ -641,15 +618,42 @@ impl Workspace {
     }
 }
 
-/// The contents of a file from a snapshot.
-pub fn of(snapshot: &Tree, path: &str) -> Option<String> {
-    Some(
-        snapshot
-            .get(path)
-            .unwrap_or_else(|| panic!("{path} isn't in {snapshot:?}"))
-            .clone()
-            .unwrap_or_else(|| panic!("{path} is a directory")),
-    )
+/// Run the CLI in some directory, checking it succeeds or fails.
+pub fn run_in<I, S>(directory: &Path, expect: Expect, args: I) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let output = Command::new(env!("CARGO_BIN_EXE_photography"))
+        .args(args)
+        .current_dir(directory)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.success(),
+        expect == Success,
+        "unexpected exit status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
+}
+
+/// What a directory should contain after moving the given `(from, to)` files
+/// out of a pre-run snapshot.
+pub fn moved(snapshot: &Tree, moves: &[(&str, &str)]) -> Tree {
+    moves
+        .iter()
+        .map(|(from, to)| {
+            let hash = snapshot
+                .get(*from)
+                .unwrap_or_else(|| panic!("{from} isn't in {snapshot:?}"))
+                .clone()
+                .unwrap_or_else(|| panic!("{from} is a directory"));
+            ((*to).to_owned(), Some(hash))
+        })
+        .collect()
 }
 
 pub fn stdout(output: &Output) -> String {

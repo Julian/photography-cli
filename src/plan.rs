@@ -12,7 +12,7 @@ use chrono::{
     DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc,
 };
 
-use crate::mover::lexists;
+use crate::mover::{lexists, openable, partial_path};
 use crate::{exif, mp4};
 
 /// The earliest year we assume we'll ever see a photo from.
@@ -101,7 +101,7 @@ pub enum Effect {
     ManualImport { reason: Option<Disagreement> },
     /// A RAW + JPEG pair where the JPEG has (GPS) EXIF data which the RAW is
     /// missing. Both are quarantined together so the data can be merged.
-    RawMissingData { jpeg: PathBuf, raw: PathBuf },
+    RawMissingData { raw: PathBuf },
     /// We think we don't need this, but are being cautious, so it's
     /// quarantined for a human to confirm.
     ConfirmTrash,
@@ -206,13 +206,8 @@ pub struct Siblings {
 impl Siblings {
     pub fn of(&mut self, directory: &Path) -> io::Result<&[PathBuf]> {
         if !self.cache.contains_key(directory) {
-            let to_read = if directory.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                directory
-            };
             let mut files = Vec::new();
-            for entry in fs::read_dir(to_read)? {
+            for entry in fs::read_dir(openable(directory))? {
                 let path = join(directory, entry?.file_name());
                 if path.is_file() {
                     files.push(path);
@@ -222,6 +217,25 @@ impl Siblings {
             self.cache.insert(directory.to_path_buf(), files);
         }
         Ok(&self.cache[directory])
+    }
+
+    fn raws_matching(
+        &mut self,
+        path: &Path,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<Vec<PathBuf>, Problem> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let listing = self
+            .of(parent)
+            .map_err(|error| Problem::new(path, error.to_string()))?;
+        Ok(listing
+            .iter()
+            .filter(|each| {
+                let name = each.file_name().unwrap_or_default().to_string_lossy();
+                predicate(&name) && suffix_in(&name, RAW_SUFFIXES)
+            })
+            .cloned()
+            .collect())
     }
 }
 
@@ -235,20 +249,10 @@ pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, 
         ));
     }
     let superstem = name.split('.').next().unwrap_or_default();
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let listing = siblings
-        .of(parent)
-        .map_err(|error| Problem::new(path, error.to_string()))?;
-    let raws: Vec<&PathBuf> = listing
-        .iter()
-        .filter(|each| {
-            let name = each.file_name().unwrap_or_default().to_string_lossy();
-            name.split('.').next() == Some(superstem) && suffix_in(&name, RAW_SUFFIXES)
-        })
-        .collect();
+    let raws = siblings.raws_matching(path, |each| each.split('.').next() == Some(superstem))?;
     match raws.as_slice() {
         [] => Ok(None),
-        [raw] => Ok(Some((*raw).clone())),
+        [raw] => Ok(Some(raw.clone())),
         raws => Err(Problem::new(
             path,
             format!(
@@ -272,7 +276,6 @@ impl Decider {
     ///
     /// Nothing happens from calling this -- it just decides what we *will*
     /// want to do with the file.
-    #[allow(clippy::too_many_lines)] // it reads best top to bottom
     pub fn decide(
         &self,
         path: &Path,
@@ -283,105 +286,37 @@ impl Decider {
             return Err(Problem::new(path, "This file name isn't valid UTF-8."));
         };
 
-        if name == ".DS_Store" {
-            return Ok(Effect::Trash);
-        }
-        if name.starts_with('.') {
-            return Ok(Effect::ConfirmTrash);
-        }
-        // Things inside hidden directories (e.g. Android's DCIM/.thumbnails)
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        if relative
-            .iter()
-            .any(|part| part.to_string_lossy().starts_with('.'))
-        {
-            return Ok(Effect::ConfirmTrash);
+        if let Some(effect) = decide_dotfile(path, name, root) {
+            return Ok(effect);
         }
 
-        let parent = path.parent().unwrap_or(Path::new(""));
         let (stem, suffix) = split_suffix(name);
-        let suffix_lower = suffix.to_lowercase();
-
-        // Undocumented Pixel Camera behavior to make `~2.jpg` images occasionally.
-        if let Some((base, tilde)) = stem.rsplit_once('~')
-            && !base.is_empty()
-            && !tilde.is_empty()
-            && tilde.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            let original = join(parent, format!("{base}{suffix}"));
-            if original.is_file() {
-                return Ok(Effect::Duplicated { better: original });
-            }
-
-            // PXL_FOO.RAW-01.MP.COVER~2.jpg -> PXL_FOO.RAW-02.ORIGINAL.dng
-            if let Some((real_stem, _)) = base.rsplit_once(".RAW-") {
-                let prefix = format!("{real_stem}.RAW-");
-                let listing = siblings
-                    .of(parent)
-                    .map_err(|error| Problem::new(path, error.to_string()))?;
-                let raws: Vec<&PathBuf> = listing
-                    .iter()
-                    .filter(|each| {
-                        let name = each.file_name().unwrap_or_default().to_string_lossy();
-                        name.starts_with(&prefix) && suffix_in(&name, RAW_SUFFIXES)
-                    })
-                    .collect();
-                if let [raw] = raws.as_slice() {
-                    return Ok(Effect::Duplicated {
-                        better: (*raw).clone(),
-                    });
-                }
-            }
-
-            return Err(Problem::new(
-                path,
-                format!(
-                    "{name} looks like a tilde-suffixed Google Camera file, but {} doesn't exist \
-                     alongside it. Perhaps we should quarantine these files for manual inspection \
-                     to decide if they should be imported as the best we've got, though it would \
-                     be good to understand when it's possible for this to happen.",
-                    original.display(),
-                ),
-            ));
+        if let Some(effect) = decide_pixel_duplicate(path, name, stem, suffix, siblings)? {
+            return Ok(effect);
         }
 
-        // Similar for other Pixel processed files like long exposure which get
-        // named like PXL_20240108_043740102.LONG_EXPOSURE-01.COVER.jpg
-        let replaced = name.replace("01.COVER", "02.ORIGINAL");
-        if replaced != name {
-            let original = join(parent, replaced);
-            if original.is_file() {
-                return Ok(Effect::Duplicated { better: original });
-            }
-        }
+        self.decide_media(path, stem, &suffix.to_lowercase(), siblings)
+    }
 
+    fn decide_media(
+        &self,
+        path: &Path,
+        stem: &str,
+        suffix_lower: &str,
+        siblings: &mut Siblings,
+    ) -> Result<Effect, Problem> {
         let unreadable =
             |error: io::Error| Problem::new(path, format!("Couldn't read this file: {error}"));
-        let metadata_datetime = if VIDEO_SUFFIXES.contains(&suffix_lower.as_str()) {
+        let metadata_datetime = if VIDEO_SUFFIXES.contains(&suffix_lower) {
             mp4::creation_time(path)
                 .map_err(unreadable)?
                 .map(|when| when.fixed_offset())
-        } else if JPEG_SUFFIXES.contains(&suffix_lower.as_str()) {
+        } else if JPEG_SUFFIXES.contains(&suffix_lower) {
             if let Some(raw) = raw_for(path, siblings)? {
-                let jpeg_gps = exif::read(path).map_err(unreadable)?.gps_tags;
-                let raw_gps = exif::read(&raw)
-                    .map_err(|error| {
-                        Problem::new(path, format!("Couldn't read {}: {error}", raw.display()))
-                    })?
-                    .gps_tags;
-                let missing = jpeg_gps
-                    .difference(&raw_gps)
-                    .any(|tag| !IGNORED_MISSING_GPS_TAGS.contains(tag));
-                if missing {
-                    return Ok(Effect::RawMissingData {
-                        jpeg: path.to_path_buf(),
-                        raw,
-                    });
-                }
-                return Ok(Effect::Duplicated { better: raw });
+                return compare_raw_pair(path, &raw);
             }
             photo_datetime(&exif::read(path).map_err(unreadable)?)
-        } else if RAW_SUFFIXES.contains(&suffix_lower.as_str()) {
+        } else if RAW_SUFFIXES.contains(&suffix_lower) {
             photo_datetime(&exif::read(path).map_err(unreadable)?)
         } else {
             return Err(Problem::new(
@@ -486,9 +421,8 @@ impl Decider {
 
     /// Decide what to do with every file in the new media directory.
     ///
-    /// Returns the planned moves (sorted by source path) along with any
+    /// Returns the planned moves (sorted deterministically) along with any
     /// problems found, which should prevent the plan from being executed.
-    #[allow(clippy::too_many_lines)] // it reads best top to bottom
     pub fn plan(
         &self,
         new_media: &Path,
@@ -510,162 +444,302 @@ impl Decider {
             }
         }
 
-        let relative = |path: &Path| path.strip_prefix(new_media).unwrap_or(path).to_path_buf();
-
-        // A RAW whose JPEG has data the RAW is missing goes along with the JPEG.
-        let pairs: Vec<Effect> = decisions
-            .values()
-            .filter(|effect| matches!(effect, Effect::RawMissingData { .. }))
-            .cloned()
-            .collect();
-        for effect in pairs {
-            if let Effect::RawMissingData { raw, .. } = &effect
-                && decisions.contains_key(raw)
-            {
-                decisions.insert(raw.clone(), effect.clone());
-            }
-        }
-
-        // Things which are already in the library are duplicates (if identical).
-        for (path, effect) in &mut decisions {
-            if !matches!(effect, Effect::Import { .. }) {
-                continue;
-            }
-            let existing = effect.destination(&relative(path), library, quarantine);
-            if !lexists(&existing) {
-                continue;
-            }
-            let is_symlink = fs::symlink_metadata(&existing).is_ok_and(|m| m.is_symlink());
-            if is_symlink {
-                problems.push(Problem::new(
-                    path,
-                    format!(
-                        "{} already exists in the library, but it's a symlink.",
-                        existing.display()
-                    ),
-                ));
-                continue;
-            }
-            if same_file::is_same_file(path, &existing).unwrap_or(false) {
-                problems.push(Problem::new(
-                    path,
-                    format!(
-                        "This is the very same file as {} (which is already in the library, \
-                         e.g. from a hard link or an interrupted move). Check that the copy in \
-                         the library is intact before deleting this one.",
-                        existing.display()
-                    ),
-                ));
-                continue;
-            }
-            match existing.is_file().then(|| same_contents(path, &existing)) {
-                Some(Ok(true)) => *effect = Effect::Duplicated { better: existing },
-                Some(Err(error)) => problems.push(Problem::new(
-                    path,
-                    format!("Couldn't compare to {}: {error}", existing.display()),
-                )),
-                Some(Ok(false)) | None => problems.push(Problem::new(
-                    path,
-                    format!(
-                        "{} already exists in the library, but it isn't identical to this file.",
-                        existing.display()
-                    ),
-                )),
-            }
-        }
-
-        // Make sure we never trash something unless we're keeping a better copy.
-        for (path, effect) in &decisions {
-            let Effect::Duplicated { better } = effect else {
-                continue;
-            };
-            let mut seen = HashSet::from([path.clone()]);
-            let mut better = better.clone();
-            let mut cycle = false;
-            while let Some(Effect::Duplicated { better: next }) = decisions.get(&better) {
-                if !seen.insert(better.clone()) {
-                    cycle = true;
-                    break;
-                }
-                better = next.clone();
-            }
-            if seen.contains(&better) {
-                cycle = true;
-            }
-            let problem = if cycle {
-                "is part of a cycle of duplicates"
-            } else {
-                match decisions.get(&better) {
-                    None if better.starts_with(library)
-                        && fs::symlink_metadata(&better).is_ok_and(|m| m.is_file()) =>
-                    {
-                        continue;
-                    }
-                    None => "doesn't seem to be getting imported",
-                    Some(Effect::Trash | Effect::ConfirmTrash) => "is itself going to be trashed",
-                    Some(_) => continue,
-                }
-            };
-            problems.push(Problem::new(
-                path,
-                format!(
-                    "This looks like a duplicate of {}, but that {problem}.",
-                    better.display()
-                ),
-            ));
-        }
-
-        let mut planned = Vec::with_capacity(decisions.len());
-        let mut destinations: HashMap<String, PathBuf> = HashMap::new();
-        for (path, effect) in decisions {
-            let destination = effect.destination(&relative(&path), library, quarantine);
-            let partial = crate::mover::partial_path(&destination);
-            if lexists(&partial) {
-                problems.push(Problem::new(
-                    &path,
-                    format!(
-                        "{} exists, which looks like a partial copy left by an earlier run. \
-                         Check it's safe to delete, and delete it.",
-                        partial.display()
-                    ),
-                ));
-            }
-            // Be conservative, and consider paths differing only by case or
-            // Unicode normalization to collide, as they do on some filesystems.
-            let other = destinations
-                .entry(collision_key(&destination))
-                .or_insert_with(|| path.clone());
-            if *other != path {
-                problems.push(Problem::new(
-                    &path,
-                    format!(
-                        "{} would also be moved to {}.",
-                        other.display(),
-                        destination.display()
-                    ),
-                ));
-            }
-            planned.push(Planned {
-                source: path,
-                effect,
-                destination,
-            });
-        }
+        propagate_raw_missing_data(&mut decisions);
+        deduplicate_against_library(
+            &mut decisions,
+            new_media,
+            library,
+            quarantine,
+            &mut problems,
+        );
+        verify_duplicate_chains(&decisions, library, &mut problems);
+        let planned = assign_destinations(decisions, new_media, library, quarantine, &mut problems);
 
         problems.sort_by_key(|problem| problem.path.display().to_string());
         (planned, problems)
     }
 }
 
+fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
+    if name == ".DS_Store" {
+        return Some(Effect::Trash);
+    }
+    if name.starts_with('.') {
+        return Some(Effect::ConfirmTrash);
+    }
+    // Things inside hidden directories (e.g. Android's DCIM/.thumbnails)
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative
+        .iter()
+        .any(|part| part.to_string_lossy().starts_with('.'))
+    {
+        return Some(Effect::ConfirmTrash);
+    }
+    None
+}
+
+fn decide_pixel_duplicate(
+    path: &Path,
+    name: &str,
+    stem: &str,
+    suffix: &str,
+    siblings: &mut Siblings,
+) -> Result<Option<Effect>, Problem> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+
+    // Undocumented Pixel Camera behavior to make `~2.jpg` images occasionally.
+    if let Some((base, tilde)) = stem.rsplit_once('~')
+        && !base.is_empty()
+        && !tilde.is_empty()
+        && tilde.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        let original = join(parent, format!("{base}{suffix}"));
+        if original.is_file() {
+            return Ok(Some(Effect::Duplicated { better: original }));
+        }
+
+        // PXL_FOO.RAW-01.MP.COVER~2.jpg -> PXL_FOO.RAW-02.ORIGINAL.dng
+        if let Some((real_stem, _)) = base.rsplit_once(".RAW-") {
+            let prefix = format!("{real_stem}.RAW-");
+            let raws = siblings.raws_matching(path, |each| each.starts_with(&prefix))?;
+            if let [raw] = raws.as_slice() {
+                return Ok(Some(Effect::Duplicated {
+                    better: raw.clone(),
+                }));
+            }
+        }
+
+        return Err(Problem::new(
+            path,
+            format!(
+                "{name} looks like a tilde-suffixed Google Camera file, but {} doesn't exist \
+                 alongside it. Perhaps we should quarantine these files for manual inspection \
+                 to decide if they should be imported as the best we've got, though it would \
+                 be good to understand when it's possible for this to happen.",
+                original.display(),
+            ),
+        ));
+    }
+
+    // Similar for other Pixel processed files like long exposure which get
+    // named like PXL_20240108_043740102.LONG_EXPOSURE-01.COVER.jpg
+    let replaced = name.replace("01.COVER", "02.ORIGINAL");
+    if replaced != name {
+        let original = join(parent, replaced);
+        if original.is_file() {
+            return Ok(Some(Effect::Duplicated { better: original }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn compare_raw_pair(jpeg: &Path, raw: &Path) -> Result<Effect, Problem> {
+    let jpeg_gps = exif::read(jpeg)
+        .map_err(|error| Problem::new(jpeg, format!("Couldn't read this file: {error}")))?
+        .gps_tags;
+    let raw_gps = exif::read(raw)
+        .map_err(|error| Problem::new(jpeg, format!("Couldn't read {}: {error}", raw.display())))?
+        .gps_tags;
+    let missing = jpeg_gps
+        .difference(&raw_gps)
+        .any(|tag| !IGNORED_MISSING_GPS_TAGS.contains(tag));
+    if missing {
+        Ok(Effect::RawMissingData {
+            raw: raw.to_path_buf(),
+        })
+    } else {
+        Ok(Effect::Duplicated {
+            better: raw.to_path_buf(),
+        })
+    }
+}
+
+/// A RAW whose JPEG has data the RAW is missing goes along with the JPEG.
+fn propagate_raw_missing_data(decisions: &mut BTreeMap<PathBuf, Effect>) {
+    let pairs: Vec<Effect> = decisions
+        .values()
+        .filter(|effect| matches!(effect, Effect::RawMissingData { .. }))
+        .cloned()
+        .collect();
+    for effect in pairs {
+        if let Effect::RawMissingData { raw } = &effect
+            && decisions.contains_key(raw)
+        {
+            decisions.insert(raw.clone(), effect);
+        }
+    }
+}
+
+/// Things which are already in the library are duplicates (if identical).
+fn deduplicate_against_library(
+    decisions: &mut BTreeMap<PathBuf, Effect>,
+    new_media: &Path,
+    library: &Path,
+    quarantine: &Path,
+    problems: &mut Vec<Problem>,
+) {
+    for (path, effect) in decisions {
+        if !matches!(effect, Effect::Import { .. }) {
+            continue;
+        }
+        let existing = effect.destination(relative_to(path, new_media), library, quarantine);
+        if !lexists(&existing) {
+            continue;
+        }
+        if fs::symlink_metadata(&existing).is_ok_and(|m| m.is_symlink()) {
+            problems.push(Problem::new(
+                path,
+                format!(
+                    "{} already exists in the library, but it's a symlink.",
+                    existing.display()
+                ),
+            ));
+            continue;
+        }
+        if same_file::is_same_file(path, &existing).unwrap_or(false) {
+            problems.push(Problem::new(
+                path,
+                format!(
+                    "This is the very same file as {} (which is already in the library, \
+                     e.g. from a hard link or an interrupted move). Check that the copy in \
+                     the library is intact before deleting this one.",
+                    existing.display()
+                ),
+            ));
+            continue;
+        }
+        match existing.is_file().then(|| same_contents(path, &existing)) {
+            Some(Ok(true)) => *effect = Effect::Duplicated { better: existing },
+            Some(Err(error)) => problems.push(Problem::new(
+                path,
+                format!("Couldn't compare to {}: {error}", existing.display()),
+            )),
+            Some(Ok(false)) | None => problems.push(Problem::new(
+                path,
+                format!(
+                    "{} already exists in the library, but it isn't identical to this file.",
+                    existing.display()
+                ),
+            )),
+        }
+    }
+}
+
+/// Make sure we never trash something unless we're keeping a better copy.
+fn verify_duplicate_chains(
+    decisions: &BTreeMap<PathBuf, Effect>,
+    library: &Path,
+    problems: &mut Vec<Problem>,
+) {
+    for (path, effect) in decisions {
+        let Effect::Duplicated { better } = effect else {
+            continue;
+        };
+        let mut seen = HashSet::from([path.clone()]);
+        let mut better = better.clone();
+        let mut cycle = false;
+        while let Some(Effect::Duplicated { better: next }) = decisions.get(&better) {
+            if !seen.insert(better.clone()) {
+                cycle = true;
+                break;
+            }
+            better = next.clone();
+        }
+        if seen.contains(&better) {
+            cycle = true;
+        }
+        let problem = if cycle {
+            "is part of a cycle of duplicates"
+        } else {
+            match decisions.get(&better) {
+                None if better.starts_with(library)
+                    && fs::symlink_metadata(&better).is_ok_and(|m| m.is_file()) =>
+                {
+                    continue;
+                }
+                None => "doesn't seem to be getting imported",
+                Some(Effect::Trash | Effect::ConfirmTrash) => "is itself going to be trashed",
+                Some(_) => continue,
+            }
+        };
+        problems.push(Problem::new(
+            path,
+            format!(
+                "This looks like a duplicate of {}, but that {problem}.",
+                better.display()
+            ),
+        ));
+    }
+}
+
+/// Compute each file's destination, checking for collisions and stale partials.
+fn assign_destinations(
+    decisions: BTreeMap<PathBuf, Effect>,
+    new_media: &Path,
+    library: &Path,
+    quarantine: &Path,
+    problems: &mut Vec<Problem>,
+) -> Vec<Planned> {
+    let mut planned = Vec::with_capacity(decisions.len());
+    let mut destinations: HashMap<String, PathBuf> = HashMap::new();
+    for (path, effect) in decisions {
+        let destination = effect.destination(relative_to(&path, new_media), library, quarantine);
+        let partial = partial_path(&destination);
+        if lexists(&partial) {
+            problems.push(Problem::new(
+                &path,
+                format!(
+                    "{} exists, which looks like a partial copy left by an earlier run. \
+                     Check it's safe to delete, and delete it.",
+                    partial.display()
+                ),
+            ));
+        }
+        // Be conservative, and consider paths differing only by case or
+        // Unicode normalization to collide, as they do on some filesystems.
+        let other = destinations
+            .entry(collision_key(&destination))
+            .or_insert_with(|| path.clone());
+        if *other != path {
+            problems.push(Problem::new(
+                &path,
+                format!(
+                    "{} would also be moved to {}.",
+                    other.display(),
+                    destination.display()
+                ),
+            ));
+        }
+        planned.push(Planned {
+            source: path,
+            effect,
+            destination,
+        });
+    }
+
+    // On macOS FAT/exFAT volumes (e.g. camera SD cards), moving a file such as
+    // `.DS_Store` causes the kernel to also remove its `._` AppleDouble sidecar.
+    // Moving `._*` files before their siblings avoids ENOENT mid-run.
+    planned.sort_by(|left, right| move_order(&left.source).cmp(&move_order(&right.source)));
+    planned
+}
+
+fn move_order(path: &Path) -> (Option<&Path>, bool, &std::ffi::OsStr) {
+    let name = path.file_name().unwrap_or_default();
+    let is_not_apple_double = !name.to_string_lossy().starts_with("._");
+    (path.parent(), is_not_apple_double, name)
+}
+
+fn relative_to<'a>(path: &'a Path, root: &Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
 /// Collect all files (i.e. non-directories) below a directory.
 ///
 /// Symlinks aren't followed (except for the top level directory itself).
 fn walk(directory: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Problem>) {
-    let entries = match fs::read_dir(if directory.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        directory
-    }) {
+    let entries = match fs::read_dir(openable(directory)) {
         Ok(entries) => entries,
         Err(error) => {
             problems.push(Problem::new(

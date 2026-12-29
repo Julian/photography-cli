@@ -6,7 +6,6 @@
 //! against a fresh read of the source, make the copy durable, and only then
 //! delete the source.
 
-use std::fmt;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,22 +30,6 @@ pub enum MoveError {
     SourceNotRemoved(io::Error),
 }
 
-impl fmt::Display for MoveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MoveError::NotMoved(error) => write!(f, "{error}"),
-            MoveError::CopyNotSynced(error) => write!(
-                f,
-                "it was copied, but couldn't be synced to disk (the original was kept): {error}"
-            ),
-            MoveError::SourceNotRemoved(error) => write!(
-                f,
-                "it was copied, but the original couldn't be removed: {error}"
-            ),
-        }
-    }
-}
-
 impl From<io::Error> for MoveError {
     fn from(error: io::Error) -> Self {
         MoveError::NotMoved(error)
@@ -56,6 +39,15 @@ impl From<io::Error> for MoveError {
 /// Does anything (including a broken symlink) exist at this path?
 pub fn lexists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// A path suitable for opening or listing (i.e. `.` rather than an empty path).
+pub fn openable(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
 }
 
 fn already_exists(path: &Path) -> io::Error {
@@ -71,15 +63,6 @@ pub fn partial_path(to: &Path) -> PathBuf {
     name.push(to.file_name().unwrap_or_default());
     name.push(".partial");
     to.with_file_name(name)
-}
-
-/// A path suitable for opening (i.e. `.` rather than an empty path).
-fn openable(path: &Path) -> &Path {
-    if path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        path
-    }
 }
 
 /// The directories (innermost first) whose entries will change when creating
@@ -116,22 +99,31 @@ pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
     }
     match link_no_clobber(source, to) {
         Ok(LinkKind::Renamed) => Ok(()),
-        Ok(LinkKind::Linked) => match fs::remove_file(source) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // `source` still holds the data, so roll back the link to
-                // avoid leaving a hard-linked pair behind.
-                if fs::remove_file(to).is_ok() {
-                    Err(MoveError::NotMoved(error))
-                } else {
-                    Err(MoveError::SourceNotRemoved(error))
-                }
-            }
-        },
+        Ok(LinkKind::Linked) => remove_source_or_rollback(source, to, |path| fs::remove_file(path)),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             copy_then_delete(source, to, &changed_directories, &INTERRUPTED)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Remove `source` after hard-linking it to `to`, rolling back `to` on failure.
+fn remove_source_or_rollback(
+    source: &Path,
+    to: &Path,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), MoveError> {
+    match remove_source(source) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // `source` still holds the data, so roll back the link to avoid
+            // leaving a hard-linked pair behind.
+            if fs::remove_file(to).is_ok() {
+                Err(MoveError::NotMoved(error))
+            } else {
+                Err(MoveError::SourceNotRemoved(error))
+            }
+        }
     }
 }
 
@@ -189,8 +181,7 @@ pub fn copy_then_delete(
         .open(&partial)?;
     let copied = copy_verified(source, &mut destination, &partial, stop);
     drop(destination);
-    let linked = copied.and_then(|()| link_no_clobber(&partial, to));
-    let link_kind = match linked {
+    let link_kind = match copied.and_then(|()| link_no_clobber(&partial, to)) {
         Ok(kind) => kind,
         Err(error) => {
             let _ = fs::remove_file(&partial);
@@ -256,27 +247,37 @@ fn sync_directory(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "interrupted")
+/// Read a file in chunks, calling `on_chunk` for each and returning the total
+/// number of bytes read. Stops with `Interrupted` if `stop` is set.
+fn read_chunks(
+    path: &Path,
+    stop: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
+    let mut buffer = vec![0u8; CHUNK];
+    let mut total = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        on_chunk(&buffer[..read])?;
+        total += read as u64;
+    }
 }
 
 /// Hash a whole file.
 fn hash(path: &Path, stop: &AtomicBool) -> io::Result<(u64, blake3::Hash)> {
     let mut hasher = blake3::Hasher::new();
-    let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
-    let mut buffer = vec![0u8; CHUNK];
-    let mut length = 0;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(interrupted());
-        }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            return Ok((length, hasher.finalize()));
-        }
-        hasher.update(&buffer[..read]);
-        length += read as u64;
-    }
+    let length = read_chunks(path, stop, |chunk| {
+        hasher.update(chunk);
+        Ok(())
+    })?;
+    Ok((length, hasher.finalize()))
 }
 
 fn copy_verified(
@@ -286,20 +287,7 @@ fn copy_verified(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let before = fs::metadata(source)?;
-    let mut reader = BufReader::with_capacity(CHUNK, File::open(source)?);
-    let mut buffer = vec![0u8; CHUNK];
-    let mut written: u64 = 0;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(interrupted());
-        }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        destination.write_all(&buffer[..read])?;
-        written += read as u64;
-    }
+    let written = read_chunks(source, stop, |chunk| destination.write_all(chunk))?;
     destination.sync_all()?;
     // Preserving times is nice, but not worth failing over (and the
     // permissions of e.g. files on FAT filesystems aren't worth preserving).
@@ -499,6 +487,61 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"abc");
         assert_eq!(fs::read(&to).unwrap(), b"abc");
         assert!(!lexists(&partial_path(&to)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_sync_classification() {
+        for error in [
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from(io::ErrorKind::InvalidInput),
+            io::Error::from_raw_os_error(22), // EINVAL
+            io::Error::from_raw_os_error(25), // ENOTTY
+            io::Error::from_raw_os_error(45), // ENOTSUP (macOS)
+            io::Error::from_raw_os_error(95), // EOPNOTSUPP (Linux)
+        ] {
+            assert!(is_unsupported_sync(&error), "{error:?}");
+        }
+        for error in [
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::from_raw_os_error(5), // EIO
+        ] {
+            assert!(!is_unsupported_sync(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn remove_source_failure_rolls_back_hard_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        let to = directory.path().join("to.jpg");
+        fs::write(&source, b"photo").unwrap();
+        fs::hard_link(&source, &to).unwrap();
+
+        let fail = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let error = remove_source_or_rollback(&source, &to, fail).unwrap_err();
+
+        let MoveError::NotMoved(error) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&source).unwrap(), b"photo");
+        assert!(!lexists(&to));
+    }
+
+    #[test]
+    fn remove_source_failure_reports_source_not_removed_if_rollback_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        let missing_to = directory.path().join("missing.jpg");
+        fs::write(&source, b"photo").unwrap();
+
+        let fail = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let error = remove_source_or_rollback(&source, &missing_to, fail).unwrap_err();
+
+        assert!(matches!(error, MoveError::SourceNotRemoved(_)));
+        assert_eq!(fs::read(&source).unwrap(), b"photo");
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::path::Path;
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta, Utc};
 
 use common::{
-    Failure, PXL, State, Success, Tree, Workspace, junk, junk_with_mtime, mtime, of, photo,
-    recently, stderr, stdout, tree, utc, video,
+    Failure, PXL, State, Success, Tree, Workspace, junk, junk_with_mtime, moved, mtime, photo,
+    recently, run_in, stderr, stdout, tree, utc, video,
 };
 
 fn naive(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> NaiveDateTime {
@@ -17,14 +17,6 @@ fn naive(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -
         .unwrap()
         .and_hms_opt(hour, minute, second)
         .unwrap()
-}
-
-/// What the library (or quarantine) should contain after moving files.
-fn moved(snapshot: &Tree, moves: &[(&str, &str)]) -> Tree {
-    moves
-        .iter()
-        .map(|(from, to)| ((*to).to_owned(), of(snapshot, from)))
-        .collect()
 }
 
 /// Nothing at all.
@@ -1167,7 +1159,7 @@ fn relative_paths() {
     photo().jpeg(workspace.new_media().join(format!("{PXL}.jpg")));
     let before = workspace.snapshot();
 
-    let output = workspace.run_in(
+    let output = run_in(
         &workspace.new_media(),
         Success,
         ["import", "-Q", "../quarantine", ".", "../library"],
@@ -1292,6 +1284,39 @@ fn imports_across_filesystems() {
         mtime(&workspace.library().join(format!("2024/01/01/{PXL}.jpg"))),
         when
     );
+}
+
+#[test]
+fn apple_double_files_move_before_siblings() {
+    let workspace = Workspace::new();
+    let new = workspace.new_media();
+    let ds_store = junk(new.join(".DS_Store"));
+    let apple_double = junk(new.join("._.DS_Store"));
+
+    let output = workspace.import(Success);
+
+    let expected = [
+        format!(
+            "{} -> {}",
+            apple_double.display(),
+            workspace
+                .quarantine()
+                .join("confirm")
+                .join("trash")
+                .join("_.DS_Store")
+                .display(),
+        ),
+        format!(
+            "{} -> {}",
+            ds_store.display(),
+            workspace
+                .quarantine()
+                .join("trash")
+                .join(".DS_Store")
+                .display(),
+        ),
+    ];
+    assert_eq!(stdout(&output).lines().collect::<Vec<_>>(), expected);
 }
 
 #[test]
