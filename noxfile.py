@@ -8,6 +8,7 @@ import nox
 ROOT = Path(__file__).parent
 PYPROJECT = ROOT / "pyproject.toml"
 PACKAGE = ROOT / "photography"
+TESTS = ROOT / "tests"
 
 PYTHON = "3.13"
 
@@ -43,7 +44,7 @@ def tests(session):
             github = None
 
         session.install("coverage[toml]")
-        session.run("coverage", "run", "-m", "pytest", PACKAGE)
+        session.run("coverage", "run", "-m", "pytest", TESTS)
         if github is None:
             session.run("coverage", "report")
         else:
@@ -57,7 +58,7 @@ def tests(session):
                     stdout=summary,
                 )
     else:
-        session.run("pytest", *session.posargs, PACKAGE)
+        session.run("pytest", *session.posargs, TESTS)
 
 
 @session()
