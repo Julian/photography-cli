@@ -31,7 +31,7 @@ pub enum MoveError {
 
 impl From<io::Error> for MoveError {
     fn from(error: io::Error) -> Self {
-        MoveError::NotMoved(error)
+        Self::NotMoved(error)
     }
 }
 
@@ -89,7 +89,7 @@ enum LinkKind {
 
 /// Move a file, refusing to overwrite anything, even across filesystems.
 pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
-    let parent = to.parent().unwrap_or(Path::new(""));
+    let parent = to.parent().unwrap_or_else(|| Path::new(""));
     let changed_directories = directories_to_sync(parent);
     fs::create_dir_all(openable(parent))?;
 

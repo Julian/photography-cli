@@ -92,7 +92,8 @@ Development
 Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all; on Windows, ``sh`` such as Git Bash is expected on ``PATH``)::
 
     $ just test     # run the tests
-    $ just lint     # rustfmt and clippy
+    $ just lint     # rustfmt, clippy, rustdoc, and cargo-machete
+    $ just deny     # advisories, licenses, bans, and sources
     $ just build    # build (and check) the PyPI distributions
 
 Besides unit tests, ``tests/`` contains black box tests of the CLI, which build real (tiny) JPEG, DNG and MP4 files to run it on.

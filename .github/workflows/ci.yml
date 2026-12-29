@@ -32,8 +32,28 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
           enable-cache: false
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
+        with:
+          tool: cargo-machete
       - name: Lint
         run: uvx --from rust-just just lint
+
+  deny:
+    name: Audit dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
+        with:
+          tool: cargo-deny
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check
 
   tests:
     name: Test on ${{ matrix.os }}
@@ -54,6 +74,8 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
           enable-cache: false
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- --deny=warnings
       - name: Run the tests
         env:
           PHOTOGRAPHY_TEST_REQUIRE_OTHER_FS: ${{ runner.os == 'Linux' && '1' || '' }}
@@ -78,20 +100,6 @@ jobs:
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo "+$MSRV" check --locked --all-targets
-
-  cargo-audit:
-    name: Audit Rust dependencies
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read  # checkout
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: Audit
-        run: cargo audit
 
   version:
     name: Check the version
@@ -118,7 +126,7 @@ jobs:
   wheels:
     name: Build a wheel for ${{ matrix.target }}
     if: github.event_name != 'schedule'
-    needs: [lint, tests, version]
+    needs: [lint, deny, tests, version]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read  # checkout
@@ -184,7 +192,7 @@ jobs:
   sdist:
     name: Build the sdist
     if: github.event_name != 'schedule'
-    needs: [lint, tests, version]
+    needs: [lint, deny, tests, version]
     runs-on: ubuntu-latest
     permissions:
       contents: read  # checkout

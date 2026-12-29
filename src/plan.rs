@@ -2,6 +2,7 @@
 //!
 //! Nothing in here moves anything -- it's always safe to plan.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -9,26 +10,25 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc,
-};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil};
 
 use crate::mover::{lexists, openable, partial_path};
 use crate::{exif, mp4};
 
 /// The earliest year we assume we'll ever see a photo from.
-const EARLIEST_YEAR: i32 = 1989;
+const EARLIEST_YEAR: i16 = 1989;
 
 /// File modification times newer than this long ago are assumed to be the
 /// time some broken filesystem copied the file, rather than when it was taken.
-const MTIME_TRUST_WINDOW: TimeDelta = TimeDelta::days(3);
+const MTIME_TRUST_WINDOW: SignedDuration = SignedDuration::from_hours(72);
 
 /// How far apart the different dates we find for a file can be before we
 /// consider them to disagree (and therefore need a human to look).
 ///
 /// We allow for 24 hours of difference because we're not always sure about
 /// time zones, and somewhere has probably introduced naive datetimes.
-const DATE_TOLERANCE: TimeDelta = TimeDelta::days(1);
+const DATE_TOLERANCE: SignedDuration = SignedDuration::from_hours(24);
 
 const JPEG_SUFFIXES: &[&str] = &[".jpg", ".jpeg"];
 const RAW_SUFFIXES: &[&str] = &[".dng"]; // TODO: other RAW extensions
@@ -38,7 +38,62 @@ const VIDEO_SUFFIXES: &[&str] = &[".mp4", ".mov"];
 /// `GPSVersionID`, `GPSImgDirectionRef` and `GPSImgDirection`.
 const IGNORED_MISSING_GPS_TAGS: &[u16] = &[0, 16, 17];
 
-pub type When = DateTime<FixedOffset>;
+/// A point in time together with the UTC offset it was recorded in.
+///
+/// Equality and ordering compare only the instant (not the offset), so stable
+/// sorting breaks same-instant ties by preference order while preserving the
+/// local calendar date for folder layout.
+#[derive(Debug, Clone, Copy)]
+pub struct When {
+    instant: Timestamp,
+    offset: Offset,
+}
+
+impl When {
+    const fn utc(instant: Timestamp) -> Self {
+        Self {
+            instant,
+            offset: Offset::UTC,
+        }
+    }
+
+    fn from_civil(datetime: civil::DateTime, offset: Offset) -> Option<Self> {
+        offset
+            .to_timestamp(datetime)
+            .ok()
+            .map(|instant| Self { instant, offset })
+    }
+
+    fn date(self) -> civil::Date {
+        self.offset.to_datetime(self.instant).date()
+    }
+}
+
+impl PartialEq for When {
+    fn eq(&self, other: &Self) -> bool {
+        self.instant == other.instant
+    }
+}
+
+impl Eq for When {}
+
+impl PartialOrd for When {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for When {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.instant.cmp(&other.instant)
+    }
+}
+
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.instant.display_with_offset(self.offset))
+    }
+}
 
 /// Something seems off about a file we're dealing with.
 ///
@@ -52,7 +107,7 @@ pub struct Problem {
 
 impl Problem {
     fn new(path: &Path, description: impl Into<String>) -> Self {
-        Problem {
+        Self {
             path: path.to_path_buf(),
             description: description.into(),
         }
@@ -76,7 +131,7 @@ pub struct Disagreement {
 impl fmt::Display for Disagreement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let show =
-            |when: Option<When>| when.map_or_else(|| "-".to_owned(), |when| when.to_rfc3339());
+            |when: Option<When>| when.map_or_else(|| "-".to_owned(), |when| when.to_string());
         write!(
             f,
             "dates disagree (path: {}, metadata: {}, mtime: {})",
@@ -110,20 +165,20 @@ pub enum Effect {
 
 impl Effect {
     /// A short human-readable name for this kind of effect.
-    pub fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> &'static str {
         match self {
-            Effect::Import { .. } => "import",
-            Effect::Trash => "trash",
-            Effect::Duplicated { .. } => "duplicate",
-            Effect::ManualImport { .. } => "manual",
-            Effect::RawMissingData { .. } => "raw-missing-data",
-            Effect::ConfirmTrash => "confirm-trash",
+            Self::Import { .. } => "import",
+            Self::Trash => "trash",
+            Self::Duplicated { .. } => "duplicate",
+            Self::ManualImport { .. } => "manual",
+            Self::RawMissingData { .. } => "raw-missing-data",
+            Self::ConfirmTrash => "confirm-trash",
         }
     }
 
     /// Whether this effect puts the file in the trash (i.e. it's known junk).
-    pub fn trashes(&self) -> bool {
-        matches!(self, Effect::Trash | Effect::Duplicated { .. })
+    pub const fn trashes(&self) -> bool {
+        matches!(self, Self::Trash | Self::Duplicated { .. })
     }
 
     /// Where this effect will move the source file (relative to the new
@@ -131,16 +186,17 @@ impl Effect {
     pub fn destination(&self, source: &Path, library: &Path, quarantine: &Path) -> PathBuf {
         let name = source.file_name().unwrap_or_default();
         match self {
-            Effect::Import { date } => {
-                let mut destination = library.to_path_buf();
-                for part in ["%Y", "%m", "%d"] {
-                    destination.push(date.format(part).to_string());
-                }
-                destination.join(name)
+            Self::Import { date } => {
+                let date = date.date();
+                library
+                    .join(format!("{:04}", date.year()))
+                    .join(format!("{:02}", date.month()))
+                    .join(format!("{:02}", date.day()))
+                    .join(name)
             }
-            Effect::Trash | Effect::Duplicated { .. } => quarantine.join("trash").join(source),
-            Effect::ManualImport { .. } => quarantine.join("keep").join(source),
-            Effect::RawMissingData { .. } => {
+            Self::Trash | Self::Duplicated { .. } => quarantine.join("trash").join(source),
+            Self::ManualImport { .. } => quarantine.join("keep").join(source),
+            Self::RawMissingData { .. } => {
                 let name_str = name.to_string_lossy();
                 let superstem = name_str.split('.').next().unwrap_or_default();
                 let mut destination = quarantine.join("confirm").join("keep").join("exif-pairs");
@@ -149,7 +205,7 @@ impl Effect {
                 }
                 destination.join(superstem).join(name)
             }
-            Effect::ConfirmTrash => {
+            Self::ConfirmTrash => {
                 // Strip leading `.` (from all path segments) to make these
                 // easier to see.
                 let mut destination = quarantine.join("confirm").join("trash");
@@ -231,7 +287,7 @@ impl Siblings {
         path: &Path,
         predicate: impl Fn(&str) -> bool,
     ) -> Result<Vec<PathBuf>, Problem> {
-        let parent = path.parent().unwrap_or(Path::new(""));
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let listing = self
             .of(parent)
             .map_err(|error| Problem::new(path, error.to_string()))?;
@@ -248,7 +304,7 @@ impl Siblings {
     /// Look up a sibling file by name, returning its exact on-disk path (so
     /// case-insensitive filesystem matches still match the key in `decisions`).
     fn find_named(&mut self, path: &Path, expected: &str) -> Result<Option<PathBuf>, Problem> {
-        let parent = path.parent().unwrap_or(Path::new(""));
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let listing = self
             .of(parent)
             .map_err(|error| Problem::new(path, error.to_string()))?;
@@ -299,7 +355,7 @@ pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, 
 
 /// Decides what to do with files, as of a particular moment.
 pub struct Decider {
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 impl Decider {
@@ -344,9 +400,7 @@ impl Decider {
         let unreadable =
             |error: io::Error| Problem::new(path, format!("Couldn't read this file: {error}"));
         let metadata_datetime = if VIDEO_SUFFIXES.contains(&suffix_lower) {
-            mp4::creation_time(path)
-                .map_err(unreadable)?
-                .map(|when| when.fixed_offset())
+            mp4::creation_time(path).map_err(unreadable)?.map(When::utc)
         } else if JPEG_SUFFIXES.contains(&suffix_lower) {
             if let Some(raw) = raw_for(path, siblings)? {
                 return compare_raw_pair(path, &raw);
@@ -360,21 +414,18 @@ impl Decider {
         let mtime = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .map_err(unreadable)?;
-        Ok(self.if_dates_match(
-            stem,
-            metadata_datetime,
-            DateTime::<Utc>::from(mtime).fixed_offset(),
-        ))
+        let mtime = Timestamp::try_from(mtime).ok().map(When::utc);
+        Ok(self.if_dates_match(stem, metadata_datetime, mtime))
     }
 
     /// Import if the file path, metadata and mtime dates match.
     ///
     /// Otherwise (or if all 3 seem wrong) manually import.
-    fn if_dates_match(&self, stem: &str, metadata: Option<When>, mtime: When) -> Effect {
+    fn if_dates_match(&self, stem: &str, metadata: Option<When>, mtime: Option<When>) -> Effect {
         // If the mtime is in the past few days (or in the future), ignore it,
         // as probably we have media whose mtime has been lost and set to when
         // we copied the files from whatever broken filesystem they came from.
-        let from_mtime = plausible(Some(mtime), self.now - MTIME_TRUST_WINDOW);
+        let from_mtime = plausible(mtime, self.now - MTIME_TRUST_WINDOW);
 
         let mut from_path = None;
         let normalized = stem.replace('-', "_");
@@ -408,7 +459,7 @@ impl Decider {
                 // Trust path dates a lot
                 if Some(*earliest) == from_path {
                     Effect::Import { date: *earliest }
-                } else if *latest - *earliest > DATE_TOLERANCE {
+                } else if latest.instant.duration_since(earliest.instant) > DATE_TOLERANCE {
                     Effect::ManualImport {
                         reason: Some(Disagreement {
                             path: from_path,
@@ -429,26 +480,29 @@ impl Decider {
         if ymd.len() != 8 || !ymd.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        let date = NaiveDate::from_ymd_opt(
+        let date = civil::Date::new(
             ymd[..4].parse().ok()?,
             ymd[4..6].parse().ok()?,
             ymd[6..].parse().ok()?,
-        )?;
+        )
+        .ok()?;
         let time =
             if (6..=12).contains(&time.len()) && time.bytes().all(|byte| byte.is_ascii_digit()) {
-                NaiveTime::from_hms_opt(
+                civil::Time::new(
                     time[..2].parse().ok()?,
                     time[2..4].parse().ok()?,
                     time[4..6].parse().ok()?,
+                    0,
                 )
+                .ok()
             } else {
                 None
             };
-        let when = date
-            .and_time(time.unwrap_or(NaiveTime::MIN))
-            .and_utc()
-            .fixed_offset();
-        plausible(Some(when), self.now)
+        let when = When::from_civil(
+            date.to_datetime(time.unwrap_or(civil::Time::MIN)),
+            Offset::UTC,
+        );
+        plausible(when, self.now)
     }
 
     /// Decide what to do with every file in the new media directory.
@@ -518,7 +572,7 @@ fn decide_pixel_duplicate(
     suffix_lower: &str,
     siblings: &mut Siblings,
 ) -> Result<Option<Effect>, Problem> {
-    let parent = path.parent().unwrap_or(Path::new(""));
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
 
     // Undocumented Pixel Camera behavior to make `~2.jpg` images occasionally.
     if let Some((base, tilde)) = stem.rsplit_once('~')
@@ -852,15 +906,15 @@ fn exif_datetime(value: Option<&str>, offset: Option<&str>) -> Option<When> {
     fn trim(s: &str) -> &str {
         s.trim_matches(['\0', ' '])
     }
-    let naive = NaiveDateTime::parse_from_str(trim(value?), "%Y:%m:%d %H:%M:%S").ok()?;
+    let naive = civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", trim(value?)).ok()?;
     let offset = offset
         .and_then(|offset| parse_offset(trim(offset)))
-        .unwrap_or(FixedOffset::east_opt(0)?);
-    naive.and_local_timezone(offset).single()
+        .unwrap_or(Offset::UTC);
+    When::from_civil(naive, offset)
 }
 
 /// Parse an EXIF `OffsetTime*` value, which looks like `+05:00`.
-fn parse_offset(offset: &str) -> Option<FixedOffset> {
+fn parse_offset(offset: &str) -> Option<Offset> {
     let bytes = offset.as_bytes();
     if bytes.len() != 6 || bytes[3] != b':' {
         return None;
@@ -880,8 +934,8 @@ fn parse_offset(offset: &str) -> Option<FixedOffset> {
     }
     let seconds = hours * 3600 + minutes * 60;
     match bytes[0] {
-        b'+' => FixedOffset::east_opt(seconds),
-        b'-' => FixedOffset::west_opt(seconds),
+        b'+' => Offset::from_seconds(seconds).ok(),
+        b'-' => Offset::from_seconds(-seconds).ok(),
         _ => None,
     }
 }
@@ -896,8 +950,8 @@ fn collision_key(path: &Path) -> String {
 }
 
 /// The given datetime, if it's a plausible time for a photo to be taken.
-fn plausible(when: Option<When>, latest: DateTime<Utc>) -> Option<When> {
-    when.filter(|when| when.year() >= EARLIEST_YEAR && *when <= latest)
+fn plausible(when: Option<When>, latest: Timestamp) -> Option<When> {
+    when.filter(|when| when.date().year() >= EARLIEST_YEAR && when.instant <= latest)
 }
 
 fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
@@ -911,7 +965,7 @@ fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
     loop {
         let left_read = read_full(&mut left, &mut left_buffer)?;
         let right_read = read_full(&mut right, &mut right_buffer)?;
-        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..left_read] {
             return Ok(false);
         }
         if left_read == 0 {
@@ -936,19 +990,20 @@ fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
 
-    fn at(year: i32, month: u32, day: u32, hour: u32) -> When {
-        Utc.with_ymd_and_hms(year, month, day, hour, 0, 0)
-            .unwrap()
-            .fixed_offset()
+    fn at_hms(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> When {
+        let dt = civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap();
+        When::from_civil(dt, Offset::UTC).unwrap()
+    }
+
+    fn at(year: i16, month: i8, day: i8, hour: i8) -> When {
+        at_hms(year, month, day, hour, 0, 0)
     }
 
     fn decider() -> Decider {
         Decider {
-            now: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            now: at(2026, 1, 1, 0).instant,
         }
     }
 
@@ -965,23 +1020,11 @@ mod tests {
     fn exif_datetimes() {
         assert_eq!(
             exif_datetime(Some("2024:01:08 04:37:40"), None),
-            Some(
-                Utc.with_ymd_and_hms(2024, 1, 8, 4, 37, 40)
-                    .unwrap()
-                    .fixed_offset()
-            )
+            Some(at_hms(2024, 1, 8, 4, 37, 40)),
         );
         let with_offset = exif_datetime(Some("2024:01:08 22:00:00\0"), Some("-05:00")).unwrap();
-        assert_eq!(
-            with_offset.offset(),
-            &FixedOffset::west_opt(5 * 3600).unwrap()
-        );
-        assert_eq!(
-            with_offset.naive_utc(),
-            Utc.with_ymd_and_hms(2024, 1, 9, 3, 0, 0)
-                .unwrap()
-                .naive_utc()
-        );
+        assert_eq!(with_offset.offset, Offset::from_hours(-5).unwrap());
+        assert_eq!(with_offset.instant, at(2024, 1, 9, 3).instant);
         assert_eq!(exif_datetime(Some("0000:00:00 00:00:00"), None), None);
         assert_eq!(exif_datetime(Some("2024-01-08T04:37:40"), None), None);
         assert_eq!(exif_datetime(None, Some("+01:00")), None);
@@ -990,9 +1033,8 @@ mod tests {
             assert_eq!(
                 exif_datetime(Some("2024:01:08 04:37:40"), Some(bad))
                     .unwrap()
-                    .offset()
-                    .local_minus_utc(),
-                0,
+                    .offset,
+                Offset::UTC,
                 "{bad:?}",
             );
         }
@@ -1009,13 +1051,13 @@ mod tests {
             "+٠٠:٠٠",
         ] {
             let parsed = exif_datetime(Some("2024:01:08 04:37:40"), Some(offset)).unwrap();
-            assert_eq!(parsed.offset().local_minus_utc(), 0, "{offset:?}");
+            assert_eq!(parsed.offset, Offset::UTC, "{offset:?}");
         }
     }
 
     #[test]
     fn fuzz_exif_datetimes_do_not_panic() {
-        let mut rng = crate::exif::tests::XorShift(0xDA7E);
+        let mut rng = exif::tests::XorShift(0xDA7E);
         let date = b"2024:01:08 04:37:40";
         let offset = b"-05:00";
         for _ in 0..20_000 {
@@ -1030,27 +1072,15 @@ mod tests {
         let decider = decider();
         assert_eq!(
             decider.datetime_from("20240101", "123456789"),
-            Some(
-                Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56)
-                    .unwrap()
-                    .fixed_offset()
-            )
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
         );
         assert_eq!(
             decider.datetime_from("20240101", "123456789.RAW_02.ORIGINAL"),
-            Some(
-                Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56)
-                    .unwrap()
-                    .fixed_offset()
-            )
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
         );
         assert_eq!(
             decider.datetime_from("20240101", "123456_1"),
-            Some(
-                Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56)
-                    .unwrap()
-                    .fixed_offset()
-            )
+            Some(at_hms(2024, 1, 1, 12, 34, 56)),
         );
         assert_eq!(
             decider.datetime_from("20240101", "WA0001"),
@@ -1074,7 +1104,7 @@ mod tests {
             decider.if_dates_match(
                 "PXL_20240101_120000000",
                 Some(at(2024, 3, 1, 12)),
-                at(2025, 12, 31, 0)
+                Some(at(2025, 12, 31, 0)),
             ),
             Effect::Import {
                 date: at(2024, 1, 1, 12)
@@ -1085,25 +1115,29 @@ mod tests {
             decider.if_dates_match(
                 "PXL_20240301_120000000",
                 Some(at(2024, 1, 1, 12)),
-                at(2025, 12, 31, 0)
+                Some(at(2025, 12, 31, 0)),
             ),
             Effect::ManualImport { reason: Some(_) },
         ));
         // Close enough uses the earliest.
         assert_eq!(
-            decider.if_dates_match("DSC_0001", Some(at(2024, 1, 2, 1)), at(2024, 1, 1, 23)),
+            decider.if_dates_match(
+                "DSC_0001",
+                Some(at(2024, 1, 2, 1)),
+                Some(at(2024, 1, 1, 23))
+            ),
             Effect::Import {
                 date: at(2024, 1, 1, 23)
             },
         );
         // No dates at all.
         assert_eq!(
-            decider.if_dates_match("DSC_0001", None, at(2025, 12, 31, 0)),
+            decider.if_dates_match("DSC_0001", None, Some(at(2025, 12, 31, 0))),
             Effect::ManualImport { reason: None }
         );
         // Numeric names are always manual.
         assert_eq!(
-            decider.if_dates_match("12345", Some(at(2024, 1, 1, 0)), at(2024, 1, 1, 0)),
+            decider.if_dates_match("12345", Some(at(2024, 1, 1, 0)), Some(at(2024, 1, 1, 0))),
             Effect::ManualImport { reason: None }
         );
     }

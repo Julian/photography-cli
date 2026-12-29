@@ -13,7 +13,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil};
 
 pub const PXL: &str = "PXL_20240101_123456789";
 
@@ -21,16 +22,15 @@ pub const PXL: &str = "PXL_20240101_123456789";
 // Dates
 // ---------------------------------------------------------------------------
 
-/// A UTC datetime.
-pub fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
-    use chrono::TimeZone;
-    Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-        .unwrap()
+/// A UTC timestamp.
+pub fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+    let dt = civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap();
+    Offset::UTC.to_timestamp(dt).unwrap()
 }
 
 /// A time recent enough that it shouldn't be trusted as an mtime.
-pub fn recently() -> DateTime<Utc> {
-    Utc::now() - TimeDelta::hours(1)
+pub fn recently() -> Timestamp {
+    Timestamp::now() - SignedDuration::from_hours(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -46,33 +46,33 @@ enum Value {
 }
 
 impl Value {
-    fn kind(&self) -> u16 {
+    const fn kind(&self) -> u16 {
         match self {
-            Value::Byte(_) => 1,
-            Value::Ascii(_) => 2,
-            Value::Short(_) => 3,
-            Value::Long(_) => 4,
-            Value::Rational(_) => 5,
+            Self::Byte(_) => 1,
+            Self::Ascii(_) => 2,
+            Self::Short(_) => 3,
+            Self::Long(_) => 4,
+            Self::Rational(_) => 5,
         }
     }
 
     fn encode(&self) -> (u32, Vec<u8>) {
         let (count, data): (usize, Vec<u8>) = match self {
-            Value::Byte(bytes) => (bytes.len(), bytes.clone()),
-            Value::Ascii(bytes) => {
+            Self::Byte(bytes) => (bytes.len(), bytes.clone()),
+            Self::Ascii(bytes) => {
                 let mut data = bytes.clone();
                 data.push(0);
                 (data.len(), data)
             }
-            Value::Short(values) => (
+            Self::Short(values) => (
                 values.len(),
                 values.iter().flat_map(|v| v.to_le_bytes()).collect(),
             ),
-            Value::Long(values) => (
+            Self::Long(values) => (
                 values.len(),
                 values.iter().flat_map(|v| v.to_le_bytes()).collect(),
             ),
-            Value::Rational(values) => (
+            Self::Rational(values) => (
                 values.len(),
                 values
                     .iter()
@@ -102,7 +102,7 @@ fn serialize_ifd(entries: &Ifd, offset: u32) -> Vec<u8> {
         header.extend(value.kind().to_le_bytes());
         header.extend(count.to_le_bytes());
         if encoded.len() <= 4 {
-            let mut inline = encoded.clone();
+            let mut inline = encoded;
             inline.resize(4, 0);
             header.extend(inline);
         } else {
@@ -182,7 +182,7 @@ pub struct Photo {
     offset: Option<Vec<u8>>,
     gps: Option<(f64, f64)>,
     gps_direction: bool,
-    mtime: Option<DateTime<Utc>>,
+    mtime: Option<Timestamp>,
 }
 
 /// A photo with no metadata at all.
@@ -192,8 +192,8 @@ pub fn photo() -> Photo {
 
 impl Photo {
     /// Set `DateTimeOriginal` to a (naive) datetime.
-    pub fn taken(mut self, when: NaiveDateTime) -> Self {
-        self.taken = Some(when.format("%Y:%m:%d %H:%M:%S").to_string().into_bytes());
+    pub fn taken(mut self, when: civil::DateTime) -> Self {
+        self.taken = Some(when.strftime("%Y:%m:%d %H:%M:%S").to_string().into_bytes());
         self
     }
 
@@ -220,7 +220,7 @@ impl Photo {
         self
     }
 
-    pub fn mtime(mut self, mtime: DateTime<Utc>) -> Self {
+    pub fn mtime(mut self, mtime: Timestamp) -> Self {
         self.mtime = Some(mtime);
         self
     }
@@ -349,9 +349,9 @@ fn mp4_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
 /// How a video's metadata should look.
 #[derive(Default, Clone)]
 pub struct Video {
-    created: Option<DateTime<Utc>>,
+    created: Option<Timestamp>,
     version: u8,
-    mtime: Option<DateTime<Utc>>,
+    mtime: Option<Timestamp>,
 }
 
 /// A video with no metadata.
@@ -360,7 +360,7 @@ pub fn video() -> Video {
 }
 
 impl Video {
-    pub fn created(mut self, created: DateTime<Utc>) -> Self {
+    pub fn created(mut self, created: Timestamp) -> Self {
         self.created = Some(created);
         self
     }
@@ -371,7 +371,7 @@ impl Video {
         self
     }
 
-    pub fn mtime(mut self, mtime: DateTime<Utc>) -> Self {
+    pub fn mtime(mut self, mtime: Timestamp) -> Self {
         self.mtime = Some(mtime);
         self
     }
@@ -379,7 +379,7 @@ impl Video {
     /// Write a (minimal, track-less) MP4.
     pub fn mp4(&self, path: impl AsRef<Path>) -> PathBuf {
         let seconds = self.created.map_or(0, |created| {
-            u64::try_from(created.timestamp() + 2_082_844_800).unwrap()
+            u64::try_from(created.as_second() + 2_082_844_800).unwrap()
         });
         let mut mvhd = vec![self.version, 0, 0, 0];
         if self.version == 1 {
@@ -418,13 +418,13 @@ pub fn junk(path: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Write some junk with the given mtime.
-pub fn junk_with_mtime(path: impl AsRef<Path>, mtime: DateTime<Utc>) -> PathBuf {
+pub fn junk_with_mtime(path: impl AsRef<Path>, mtime: Timestamp) -> PathBuf {
     let path = junk(path);
     set_mtime(&path, mtime);
     path
 }
 
-fn write(path: &Path, data: &[u8], mtime: Option<DateTime<Utc>>) -> PathBuf {
+fn write(path: &Path, data: &[u8], mtime: Option<Timestamp>) -> PathBuf {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, data).unwrap();
     if let Some(mtime) = mtime {
@@ -433,11 +433,12 @@ fn write(path: &Path, data: &[u8], mtime: Option<DateTime<Utc>>) -> PathBuf {
     path.to_path_buf()
 }
 
-pub fn set_mtime(path: &Path, mtime: DateTime<Utc>) {
-    let when = if mtime.timestamp() >= 0 {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(mtime.timestamp()).unwrap())
+pub fn set_mtime(path: &Path, mtime: Timestamp) {
+    let seconds = mtime.as_second();
+    let when = if seconds >= 0 {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap())
     } else {
-        SystemTime::UNIX_EPOCH - Duration::from_secs(mtime.timestamp().unsigned_abs())
+        SystemTime::UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
     };
     File::options()
         .write(true)
@@ -447,8 +448,8 @@ pub fn set_mtime(path: &Path, mtime: DateTime<Utc>) {
         .unwrap();
 }
 
-pub fn mtime(path: &Path) -> DateTime<Utc> {
-    DateTime::<Utc>::from(fs::metadata(path).unwrap().modified().unwrap())
+pub fn mtime(path: &Path) -> Timestamp {
+    Timestamp::try_from(fs::metadata(path).unwrap().modified().unwrap()).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -548,7 +549,7 @@ impl Workspace {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join("new")).unwrap();
         fs::create_dir(directory.path().join("library")).unwrap();
-        Workspace { directory }
+        Self { directory }
     }
 
     pub fn root(&self) -> &Path {

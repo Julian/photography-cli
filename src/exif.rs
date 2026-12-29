@@ -53,10 +53,10 @@ pub fn read(path: &Path) -> io::Result<Exif> {
     reader.seek(SeekFrom::Start(0))?;
 
     if magic[..2] == [0xFF, 0xD8] {
-        match jpeg_exif_segment(&mut reader)? {
-            Some(segment) => parse_tiff(&mut Cursor::new(segment)),
-            None => Ok(Exif::default()),
-        }
+        jpeg_exif_segment(&mut reader)?.map_or_else(
+            || Ok(Exif::default()),
+            |segment| parse_tiff(&mut Cursor::new(segment)),
+        )
     } else if &magic == b"II*\0" || &magic == b"MM\0*" {
         parse_tiff(&mut reader)
     } else {
@@ -119,7 +119,7 @@ struct Tiff<'a, R> {
 }
 
 impl<R: Read + Seek> Tiff<'_, R> {
-    fn u16(&self, bytes: [u8; 2]) -> u16 {
+    const fn u16(&self, bytes: [u8; 2]) -> u16 {
         if self.big_endian {
             u16::from_be_bytes(bytes)
         } else {
@@ -127,7 +127,7 @@ impl<R: Read + Seek> Tiff<'_, R> {
         }
     }
 
-    fn u32(&self, bytes: [u8; 4]) -> u32 {
+    const fn u32(&self, bytes: [u8; 4]) -> u32 {
         if self.big_endian {
             u32::from_be_bytes(bytes)
         } else {
@@ -232,7 +232,7 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     /// A little TIFF writer, for building test inputs.
@@ -361,22 +361,22 @@ pub(crate) mod tests {
     }
 
     /// A tiny deterministic PRNG, so we can fuzz without dependencies.
-    pub(crate) struct XorShift(pub u64);
+    pub struct XorShift(pub u64);
 
     impl XorShift {
-        pub(crate) fn next(&mut self) -> u64 {
+        pub fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
         }
 
-        pub(crate) fn below(&mut self, n: usize) -> usize {
+        pub fn below(&mut self, n: usize) -> usize {
             usize::try_from(self.next() % (n as u64)).unwrap()
         }
 
         /// Randomly corrupt (and maybe truncate or extend) some bytes.
-        pub(crate) fn mutate(&mut self, data: &[u8]) -> Vec<u8> {
+        pub fn mutate(&mut self, data: &[u8]) -> Vec<u8> {
             let mut data = data.to_vec();
             for _ in 0..=self.below(8) {
                 if data.is_empty() {

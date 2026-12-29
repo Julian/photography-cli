@@ -6,17 +6,23 @@ default:
 test *args:
     cargo test --locked {{ args }}
 
-# Check formatting and lints.
+# Check formatting, lints, docs, and unused dependencies.
 lint:
-    cargo fmt --check
+    cargo fmt --all -- --check
     cargo clippy --all-targets --locked -- --deny=warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+    cargo machete
+
+# Audit dependencies, licenses, bans, and sources with cargo-deny.
+deny:
+    cargo deny check
 
 # Format the code.
 fmt:
-    cargo fmt
+    cargo fmt --all
 
 # Everything CI checks (other than packaging).
-check: lint test
+check: lint deny test
 
 # Build the PyPI distributions (wheel and sdist), and check them.
 build:
@@ -24,10 +30,6 @@ build:
     uvx maturin build --release --locked --out dist
     uvx maturin sdist --out dist
     uvx twine check --strict dist/*
-
-# Audit dependencies for known vulnerabilities (needs `cargo install cargo-audit`).
-audit:
-    cargo audit
 
 # Check the code builds with the minimum supported Rust version.
 msrv:

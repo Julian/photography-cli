@@ -4,13 +4,13 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::Timestamp;
 
 /// Seconds between the MP4 epoch (1904-01-01) and the Unix epoch.
 const MP4_EPOCH_OFFSET: i64 = 2_082_844_800;
 
 /// The creation time from the file's `mvhd` box, if it has one (and it's set).
-pub fn creation_time(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
+pub fn creation_time(path: &Path) -> io::Result<Option<Timestamp>> {
     let mut reader = BufReader::new(File::open(path)?);
     creation_time_from(&mut reader)
 }
@@ -19,7 +19,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<DateTime<Utc>>> {
+fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Timestamp>> {
     let end = reader.seek(SeekFrom::End(0))?;
     if end < 8 {
         return Err(invalid("file is too short to be an MP4"));
@@ -82,8 +82,7 @@ fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<DateT
     }
     let created = i64::try_from(seconds)
         .ok()
-        .and_then(|seconds| TimeDelta::try_seconds(seconds - MP4_EPOCH_OFFSET))
-        .and_then(|delta| DateTime::UNIX_EPOCH.checked_add_signed(delta));
+        .and_then(|seconds| Timestamp::from_second(seconds - MP4_EPOCH_OFFSET).ok());
     Ok(created)
 }
 
@@ -155,8 +154,6 @@ fn find_box<R: Read + Seek>(
 mod tests {
     use std::io::Cursor;
 
-    use chrono::TimeZone;
-
     use super::*;
 
     fn boxed(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -184,7 +181,7 @@ mod tests {
         payload.extend([0u8; 92]);
         assert_eq!(
             creation_time_from(&mut Cursor::new(mp4(&payload))).unwrap(),
-            Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            Some(Timestamp::from_second(1_700_000_000).unwrap()),
         );
     }
 
@@ -196,7 +193,7 @@ mod tests {
         payload.extend([0u8; 100]);
         assert_eq!(
             creation_time_from(&mut Cursor::new(mp4(&payload))).unwrap(),
-            Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            Some(Timestamp::from_second(1_700_000_000).unwrap()),
         );
     }
 
@@ -236,7 +233,7 @@ mod tests {
         data.extend(&mvhd);
         assert_eq!(
             creation_time_from(&mut Cursor::new(data)).unwrap(),
-            Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            Some(Timestamp::from_second(1_700_000_000).unwrap()),
         );
     }
 

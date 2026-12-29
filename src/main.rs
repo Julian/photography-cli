@@ -11,9 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Utc;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use jiff::Timestamp;
 
 use crate::mover::{INTERRUPTED, MoveError};
 use crate::plan::{Decider, Effect, Planned, Siblings};
@@ -258,7 +258,9 @@ fn run(arguments: &Arguments, select: impl Fn(&Effect) -> bool) -> ExitCode {
         }
     }
 
-    let decider = Decider { now: Utc::now() };
+    let decider = Decider {
+        now: Timestamp::now(),
+    };
     let (planned, problems) = decider.plan(&new_media, &library, &quarantine);
     if !problems.is_empty() {
         for problem in &problems {

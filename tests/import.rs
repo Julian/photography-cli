@@ -5,18 +5,16 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use chrono::{NaiveDate, NaiveDateTime, TimeDelta, Utc};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil};
 
 use common::{
     Failure, PXL, State, Success, Tree, Workspace, junk, junk_with_mtime, moved, mtime, photo,
     recently, run_in, stderr, stdout, tree, utc, video,
 };
 
-fn naive(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(hour, minute, second)
-        .unwrap()
+fn naive(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> civil::DateTime {
+    civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap()
 }
 
 /// Nothing at all.
@@ -281,9 +279,9 @@ fn bogus_exif_dates_are_ignored() {
 #[test]
 fn exif_date_in_the_future_is_ignored() {
     let workspace = Workspace::new();
-    let future = Utc::now() + TimeDelta::days(400);
+    let future = Timestamp::now() + SignedDuration::from_hours(400 * 24);
     photo()
-        .taken(future.naive_utc())
+        .taken(Offset::UTC.to_datetime(future))
         .mtime(recently())
         .jpeg(workspace.new_media().join("DSC_0003.jpg"));
     let before = workspace.snapshot();
@@ -368,11 +366,11 @@ fn old_mtime_is_trusted() {
 
 #[test]
 fn untrustworthy_mtimes_are_ignored() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     for mtime in [
         recently(),
-        now - TimeDelta::days(2),
-        now + TimeDelta::days(3650),
+        now - SignedDuration::from_hours(2 * 24),
+        now + SignedDuration::from_hours(3650 * 24),
         utc(1980, 1, 1, 0, 0, 0),
     ] {
         let workspace = Workspace::new();
