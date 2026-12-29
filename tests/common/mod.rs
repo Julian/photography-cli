@@ -6,8 +6,8 @@
 #![allow(dead_code)] // not every test file uses every helper
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -503,12 +503,9 @@ fn walk(root: &Path, directory: &Path, result: &mut Tree) {
 
 /// A short summary of a file's contents.
 pub fn contents(path: &Path) -> String {
-    let hash = blake3::hash(&fs::read(path).unwrap());
-    let mut summary = String::new();
-    for byte in &hash.as_bytes()[..8] {
-        write!(summary, "{byte:02x}").unwrap();
-    }
-    summary
+    let mut hasher = DefaultHasher::new();
+    fs::read(path).unwrap().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// Build a `Tree` literal.

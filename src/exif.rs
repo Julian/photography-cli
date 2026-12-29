@@ -157,11 +157,18 @@ impl<R: Read + Seek> Tiff<'_, R> {
             .collect())
     }
 
-    fn pointer(&self, entries: &[Entry], tag: u16) -> Option<u32> {
-        entries
+    fn pointer(&self, entries: &[Entry], tag: u16) -> io::Result<Option<u32>> {
+        let Some(entry) = entries
             .iter()
-            .find(|entry| entry.tag == tag && matches!(entry.kind, LONG | IFD) && entry.count >= 1)
-            .map(|entry| self.u32(entry.value))
+            .find(|entry| entry.tag == tag && matches!(entry.kind, LONG | IFD) && entry.count == 1)
+        else {
+            return Ok(None);
+        };
+        match self.u32(entry.value) {
+            0 => Ok(None),
+            1..8 => Err(invalid(format!("invalid IFD offset for tag {tag:#x}"))),
+            offset => Ok(Some(offset)),
+        }
     }
 
     fn ascii(&mut self, entries: &[Entry], tag: u16) -> io::Result<Option<String>> {
@@ -211,10 +218,13 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
     };
     let mut tiff = Tiff { reader, big_endian };
     let ifd0_offset = tiff.u32([header[4], header[5], header[6], header[7]]);
+    if ifd0_offset < 8 {
+        return Err(invalid("invalid IFD0 offset"));
+    }
     let ifd0 = tiff.ifd(ifd0_offset)?;
 
     let (mut date_time_original, mut offset_time_original) =
-        if let Some(offset) = tiff.pointer(&ifd0, EXIF_IFD_POINTER) {
+        if let Some(offset) = tiff.pointer(&ifd0, EXIF_IFD_POINTER)? {
             let entries = tiff.ifd(offset)?;
             (
                 tiff.ascii(&entries, DATE_TIME_ORIGINAL)?,
@@ -230,7 +240,7 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
     if offset_time_original.is_none() {
         offset_time_original = tiff.ascii(&ifd0, OFFSET_TIME_ORIGINAL)?;
     }
-    let gps_tags = if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER) {
+    let gps_tags = if let Some(offset) = tiff.pointer(&ifd0, GPS_IFD_POINTER)? {
         tiff.ifd(offset)?.iter().map(|entry| entry.tag).collect()
     } else {
         BTreeSet::new()
@@ -455,6 +465,31 @@ pub mod tests {
                 let _ = parse_tiff(&mut Cursor::new(segment));
             }
         }
+    }
+
+    #[test]
+    fn null_and_multi_count_ifd_pointers_are_ignored() {
+        let mut data = b"II*\0".to_vec();
+        data.extend(8u32.to_le_bytes());
+        data.extend(3u16.to_le_bytes());
+        // Null EXIF pointer (value 0)
+        data.extend(EXIF_IFD_POINTER.to_le_bytes());
+        data.extend(LONG.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        // Null GPS pointer (value 0)
+        data.extend(GPS_IFD_POINTER.to_le_bytes());
+        data.extend(LONG.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        // Multi-count pointer (count 2 -> value is an array offset, not an IFD)
+        data.extend(GPS_IFD_POINTER.to_le_bytes());
+        data.extend(LONG.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+        data.extend(999u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+
+        assert_eq!(parse_tiff(&mut Cursor::new(data)).unwrap(), Exif::default());
     }
 
     #[test]

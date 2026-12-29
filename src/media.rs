@@ -55,10 +55,17 @@ pub fn split_suffix(name: &str) -> (&str, &str) {
     }
 }
 
+/// Which file failed to read when comparing GPS tags of a JPEG/RAW pair.
+#[derive(Debug)]
+pub enum GpsReadError {
+    Jpeg(io::Error),
+    Raw(io::Error),
+}
+
 /// Whether `jpeg` carries GPS EXIF tags that `raw` is missing.
-pub fn raw_missing_gps(jpeg: &Path, raw: &Path) -> Result<bool, (&'static str, io::Error)> {
-    let jpeg_gps = exif::read(jpeg).map_err(|e| ("jpeg", e))?.gps_tags;
-    let raw_gps = exif::read(raw).map_err(|e| ("raw", e))?.gps_tags;
+pub fn raw_missing_gps(jpeg: &Path, raw: &Path) -> Result<bool, GpsReadError> {
+    let jpeg_gps = exif::read(jpeg).map_err(GpsReadError::Jpeg)?.gps_tags;
+    let raw_gps = exif::read(raw).map_err(GpsReadError::Raw)?.gps_tags;
     Ok(jpeg_gps
         .difference(&raw_gps)
         .any(|tag| !IGNORED_MISSING_GPS_TAGS.contains(tag)))

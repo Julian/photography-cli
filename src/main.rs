@@ -99,25 +99,37 @@ fn normalized(path: &Path) -> PathBuf {
     result
 }
 
-/// Resolve a path that may not exist yet by canonicalizing its nearest
-/// existing ancestor and re-attaching the remaining components.
+/// Resolve a path that may not exist yet, canonicalizing existing prefixes
+/// and collapsing `.` / `..` components so containment checks can't be
+/// bypassed via symlinks or `nonexistent/..`.
 fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
-    let mut tail = Vec::new();
-    let mut current = absolute.as_path();
-    while !current.exists() {
-        let Some(name) = current.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => break,
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !missing {
+                    resolved = resolved.canonicalize()?;
+                }
+                resolved.pop();
+                missing = !resolved.exists();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if !missing {
+                    match resolved.canonicalize() {
+                        Ok(canon) => resolved = canon,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         }
-    }
-    let mut resolved = current.canonicalize()?;
-    for name in tail.into_iter().rev() {
-        resolved.push(name);
     }
     Ok(resolved)
 }
@@ -227,26 +239,40 @@ fn run(arguments: &Arguments, only_trash: bool) -> ExitCode {
             quarantine.display(),
         ));
     }
-    if let (Ok(canon_lib), Ok(canon_new)) = (library.canonicalize(), new_media.canonicalize()) {
-        reject_inside(&canon_lib, &library, "LIBRARY", &canon_new, &new_media);
-        reject_inside(&canon_new, &new_media, "NEW_MEDIA", &canon_lib, &library);
-        if let Ok(canon_q) = resolve_path(&quarantine) {
-            reject_inside(
-                &canon_q,
-                &quarantine,
-                "--quarantine-into",
-                &canon_new,
-                &new_media,
-            );
-            reject_inside(
-                &canon_q,
-                &quarantine,
-                "--quarantine-into",
-                &canon_lib,
-                &library,
-            );
-        }
-    }
+    let canon_new = new_media.canonicalize().unwrap_or_else(|error| {
+        usage_error(format!(
+            "Invalid value for 'NEW_MEDIA': couldn't resolve {}: {error}",
+            new_media.display(),
+        ))
+    });
+    let canon_lib = library.canonicalize().unwrap_or_else(|error| {
+        usage_error(format!(
+            "Invalid value for 'LIBRARY': couldn't resolve {}: {error}",
+            library.display(),
+        ))
+    });
+    let canon_q = resolve_path(&quarantine).unwrap_or_else(|error| {
+        usage_error(format!(
+            "Invalid value for '--quarantine-into': couldn't resolve {}: {error}",
+            quarantine.display(),
+        ))
+    });
+    reject_inside(&canon_lib, &library, "LIBRARY", &canon_new, &new_media);
+    reject_inside(&canon_new, &new_media, "NEW_MEDIA", &canon_lib, &library);
+    reject_inside(
+        &canon_q,
+        &quarantine,
+        "--quarantine-into",
+        &canon_new,
+        &new_media,
+    );
+    reject_inside(
+        &canon_q,
+        &quarantine,
+        "--quarantine-into",
+        &canon_lib,
+        &library,
+    );
 
     let plan = match Plan::build(&new_media, &library, &quarantine, Timestamp::now()) {
         Ok(plan) => {
@@ -338,6 +364,7 @@ fn execute(plan: &Plan, dry_run: bool) -> ExitCode {
             each.source.display(),
             each.destination.display()
         );
+        let _ = stdout.flush();
         *counts.entry(each.effect.kind()).or_default() += 1;
     }
 
@@ -347,10 +374,11 @@ fn execute(plan: &Plan, dry_run: bool) -> ExitCode {
         .map(|(kind, n)| format!("{n} {kind}"))
         .collect();
     let verb = if dry_run { "Would move" } else { "Moved" };
-    eprintln!(
-        "{}",
-        format!("{verb} {total} file(s). {}", summary.join(", ")).trim_end()
-    );
+    if summary.is_empty() {
+        eprintln!("{verb} {total} file(s).");
+    } else {
+        eprintln!("{verb} {total} file(s). {}", summary.join(", "));
+    }
     if result != ExitCode::SUCCESS && !dry_run {
         eprintln!(
             "Stopped early. Nothing is lost: everything listed above was moved, and everything \
@@ -378,5 +406,13 @@ mod tests {
         assert_eq!(normalized(Path::new("./.")), Path::new("."));
         assert_eq!(normalized(Path::new("/a//b")), Path::new("/a/b"));
         assert_eq!(normalized(Path::new("../a")), Path::new("../a"));
+    }
+
+    #[test]
+    fn resolving_nonexistent_parent_dir() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let candidate = directory.path().join("nonexistent").join("..").join("q");
+        assert_eq!(resolve_path(&candidate).unwrap(), root.join("q"));
     }
 }

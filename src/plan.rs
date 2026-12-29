@@ -5,17 +5,17 @@
 //! problems.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use walkdir::WalkDir;
 
-use crate::media::{self, Kind, split_suffix};
-use crate::mover::{lexists, openable, partial_path};
+use crate::media::{self, GpsReadError, Kind, split_suffix};
+use crate::mover::{lexists, openable, partial_path, same_contents};
 use crate::when::{self, Disagreement, When};
 
 /// Something seems off about a file we're dealing with.
@@ -98,12 +98,11 @@ impl Effect {
             Self::ManualImport { .. } => quarantine.join("keep").join(source),
             Self::RawMissingData { .. } => {
                 let name_str = name.to_string_lossy();
-                let superstem = name_str.split('.').next().unwrap_or_default();
                 let mut destination = quarantine.join("confirm").join("keep").join("exif-pairs");
                 if let Some(parent) = source.parent() {
                     destination.push(parent);
                 }
-                destination.join(superstem).join(name)
+                destination.join(superstem(&name_str)).join(name)
             }
             Self::ConfirmTrash => {
                 // Strip leading `.` (from all path segments) to make these
@@ -176,7 +175,7 @@ impl Plan {
         if problems.is_empty() {
             Ok(Self { moves })
         } else {
-            problems.sort_by_key(|problem| problem.path.display().to_string());
+            problems.sort_by(|left, right| left.path.cmp(&right.path));
             Err(problems)
         }
     }
@@ -206,11 +205,11 @@ pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, 
             "We're looking for the RAW file for a non-JPEG!",
         ));
     }
-    let superstem = name.split('.').next().unwrap_or_default();
-    if superstem.is_empty() {
+    let stem = superstem(&name);
+    if stem.is_empty() {
         return Ok(None);
     }
-    let raws = siblings.raws_matching(path, |each| each.split('.').next() == Some(superstem))?;
+    let raws = siblings.raws_with_superstem(path, stem)?;
     match raws.as_slice() {
         [] => Ok(None),
         [raw] => Ok(Some(raw.clone())),
@@ -227,45 +226,93 @@ pub fn raw_for(path: &Path, siblings: &mut Siblings) -> Result<Option<PathBuf>, 
     }
 }
 
-/// A cache of directory listings (of regular files), as we look at siblings a lot.
+/// Everything before the first `.` in a file name (e.g. `PXL_1` for `PXL_1.RAW-01.jpg`).
+fn superstem(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default()
+}
+
+/// Indexed regular files in a single directory for O(1) sibling lookups.
+#[derive(Debug, Default)]
+struct DirListing {
+    by_name: HashMap<OsString, PathBuf>,
+    by_folded_name: HashMap<String, Vec<PathBuf>>,
+    raws_by_superstem: HashMap<String, Vec<PathBuf>>,
+}
+
+/// A cache of indexed directory listings (of regular files), as we look at
+/// siblings a lot.
 #[derive(Debug, Default)]
 pub struct Siblings {
-    cache: HashMap<PathBuf, Vec<PathBuf>>,
+    cache: HashMap<PathBuf, DirListing>,
 }
 
 impl Siblings {
-    fn of(&mut self, directory: &Path) -> io::Result<&[PathBuf]> {
+    fn of(&mut self, directory: &Path) -> io::Result<&DirListing> {
         if !self.cache.contains_key(directory) {
-            let mut files = Vec::new();
+            let mut entries = Vec::new();
             for entry in fs::read_dir(openable(directory))? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
-                    files.push(join(directory, entry.file_name()));
+                    let name = entry.file_name();
+                    let path = join(directory, &name);
+                    entries.push((name, path));
                 }
             }
-            files.sort();
-            self.cache.insert(directory.to_path_buf(), files);
+            entries.sort_by(|left, right| left.1.cmp(&right.1));
+            let mut listing = DirListing::default();
+            for (name, path) in entries {
+                let name_str = name.to_string_lossy();
+                if Kind::from_name(&name_str) == Some(Kind::Raw) {
+                    listing
+                        .raws_by_superstem
+                        .entry(superstem(&name_str).to_owned())
+                        .or_default()
+                        .push(path.clone());
+                }
+                listing
+                    .by_folded_name
+                    .entry(collision_key(Path::new(&name)))
+                    .or_default()
+                    .push(path.clone());
+                listing.by_name.insert(name, path);
+            }
+            self.cache.insert(directory.to_path_buf(), listing);
         }
         Ok(&self.cache[directory])
     }
 
-    fn raws_matching(
-        &mut self,
-        path: &Path,
-        predicate: impl Fn(&str) -> bool,
-    ) -> Result<Vec<PathBuf>, Problem> {
+    fn raws_with_superstem(&mut self, path: &Path, stem: &str) -> Result<Vec<PathBuf>, Problem> {
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let listing = self
             .of(parent)
             .map_err(|error| Problem::new(path, error.to_string()))?;
         Ok(listing
-            .iter()
-            .filter(|each| {
-                let name = each.file_name().unwrap_or_default().to_string_lossy();
-                predicate(&name) && Kind::from_name(&name) == Some(Kind::Raw)
-            })
+            .raws_by_superstem
+            .get(stem)
             .cloned()
-            .collect())
+            .unwrap_or_default())
+    }
+
+    fn raws_with_prefix(&mut self, path: &Path, prefix: &str) -> Result<Vec<PathBuf>, Problem> {
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let listing = self
+            .of(parent)
+            .map_err(|error| Problem::new(path, error.to_string()))?;
+        Ok(listing
+            .raws_by_superstem
+            .get(superstem(prefix))
+            .map(|raws| {
+                raws.iter()
+                    .filter(|each| {
+                        each.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .starts_with(prefix)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Look up a sibling file by name, returning its exact on-disk path (so
@@ -275,18 +322,35 @@ impl Siblings {
         let listing = self
             .of(parent)
             .map_err(|error| Problem::new(path, error.to_string()))?;
-        let exact = OsStr::new(expected);
-        if let Some(found) = listing.iter().find(|each| each.file_name() == Some(exact)) {
+        if let Some(found) = listing.by_name.get(OsStr::new(expected)) {
             return Ok(Some(found.clone()));
         }
         let candidate = join(parent, expected);
         if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-            return Ok(listing
-                .iter()
-                .find(|each| same_file::is_same_file(each, &candidate).unwrap_or(false))
-                .cloned());
+            let folded = collision_key(Path::new(expected));
+            if let Some(matches) = listing.by_folded_name.get(&folded) {
+                return Ok(matches
+                    .iter()
+                    .find(|each| same_file::is_same_file(each, &candidate).unwrap_or(false))
+                    .cloned());
+            }
         }
         Ok(None)
+    }
+}
+
+fn decide_jpeg_with_raw(path: &Path, raw: PathBuf) -> Result<Effect, Problem> {
+    match media::raw_missing_gps(path, &raw) {
+        Ok(true) => Ok(Effect::RawMissingData { raw }),
+        Ok(false) => Ok(Effect::Duplicated { better: raw }),
+        Err(GpsReadError::Raw(error)) => Err(Problem::new(
+            path,
+            format!("Couldn't read {}: {error}", raw.display()),
+        )),
+        Err(GpsReadError::Jpeg(error)) => Err(Problem::new(
+            path,
+            format!("Couldn't read this file: {error}"),
+        )),
     }
 }
 
@@ -296,6 +360,9 @@ fn decide(
     now: Timestamp,
     siblings: &mut Siblings,
 ) -> Result<Effect, Problem> {
+    if relative_to(path, root).to_str().is_none() {
+        return Err(Problem::new(path, "This path isn't valid UTF-8."));
+    }
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return Err(Problem::new(path, "This file name isn't valid UTF-8."));
     };
@@ -319,18 +386,7 @@ fn decide(
     if kind == Kind::Jpeg
         && let Some(raw) = raw_for(path, siblings)?
     {
-        return match media::raw_missing_gps(path, &raw) {
-            Ok(true) => Ok(Effect::RawMissingData { raw }),
-            Ok(false) => Ok(Effect::Duplicated { better: raw }),
-            Err(("raw", error)) => Err(Problem::new(
-                path,
-                format!("Couldn't read {}: {error}", raw.display()),
-            )),
-            Err((_, error)) => Err(Problem::new(
-                path,
-                format!("Couldn't read this file: {error}"),
-            )),
-        };
+        return decide_jpeg_with_raw(path, raw);
     }
 
     let unreadable =
@@ -391,11 +447,9 @@ fn decide_pixel_duplicate(
             && let Some((real_stem, _)) = base.rsplit_once(".RAW-")
         {
             let prefix = format!("{real_stem}.RAW-");
-            let raws = siblings.raws_matching(path, |each| each.starts_with(&prefix))?;
+            let raws = siblings.raws_with_prefix(path, &prefix)?;
             if let [raw] = raws.as_slice() {
-                return Ok(Some(Effect::Duplicated {
-                    better: raw.clone(),
-                }));
+                return decide_jpeg_with_raw(path, raw.clone()).map(Some);
             }
         }
 
@@ -635,10 +689,7 @@ fn walk_files(root: &Path, problems: &mut Vec<Problem>) -> Vec<PathBuf> {
         match entry {
             Err(error) => {
                 let path = strip_leading_dot(error.path().unwrap_or(root));
-                problems.push(Problem::new(
-                    &path,
-                    format!("Couldn't list this directory: {error}"),
-                ));
+                problems.push(Problem::new(&path, format!("Couldn't read entry: {error}")));
             }
             Ok(entry) if entry.depth() == 0 => {}
             Ok(entry) => {
@@ -685,40 +736,6 @@ fn collision_key(path: &Path) -> String {
         .nfc()
         .collect::<String>()
         .to_lowercase()
-}
-
-fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
-    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
-        return Ok(false);
-    }
-    let mut left = File::open(left)?;
-    let mut right = File::open(right)?;
-    let mut left_buffer = vec![0u8; 1 << 16];
-    let mut right_buffer = vec![0u8; 1 << 16];
-    loop {
-        let left_read = read_full(&mut left, &mut left_buffer)?;
-        let right_read = read_full(&mut right, &mut right_buffer)?;
-        if left_read != right_read || left_buffer[..left_read] != right_buffer[..left_read] {
-            return Ok(false);
-        }
-        if left_read == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-/// Read until the buffer is full or we hit EOF.
-fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buffer.len() {
-        match reader.read(&mut buffer[total..]) {
-            Ok(0) => break,
-            Ok(read) => total += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(total)
 }
 
 #[cfg(test)]

@@ -103,7 +103,12 @@ fn read_box_header<R: Read + Seek>(
         header[0], header[1], header[2], header[3],
     ]));
     let kind = [header[4], header[5], header[6], header[7]];
-    if !kind.iter().all(|byte| (0x20..=0x7E).contains(byte)) {
+    // ISO BMFF / QuickTime 4CCs are printable ASCII, except MacRoman `©` (0xA9)
+    // used by QuickTime metadata atoms like `©day`, `©xyz`, `©nam`.
+    if !kind
+        .iter()
+        .all(|byte| (0x20..=0x7E).contains(byte) || *byte == 0xA9)
+    {
         return Err(invalid(format!("invalid box type at offset {offset}")));
     }
     let mut header_size = 8;
@@ -255,6 +260,26 @@ mod tests {
         data.extend(boxed(*b"moov", &bad_child));
         data.extend(boxed(*b"free", &[0; 32]));
         assert!(creation_time_from(&mut Cursor::new(data)).is_err());
+    }
+
+    #[test]
+    fn quicktime_copyright_atoms() {
+        let seconds = u32::try_from(1_700_000_000 + MP4_EPOCH_OFFSET).unwrap();
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend(seconds.to_be_bytes());
+        payload.extend([0u8; 92]);
+
+        let mut moov = boxed([0xA9, b'd', b'a', b'y'], b"2023-11-14");
+        moov.extend(boxed(*b"mvhd", &payload));
+
+        let mut data = boxed(*b"ftyp", b"qt  \0\0\0\0qt  ");
+        data.extend(boxed([0xA9, b'x', b'y', b'z'], b"+40.7-074.0/"));
+        data.extend(boxed(*b"moov", &moov));
+
+        assert_eq!(
+            creation_time_from(&mut Cursor::new(data)).unwrap(),
+            Some(Timestamp::from_second(1_700_000_000).unwrap()),
+        );
     }
 
     #[test]

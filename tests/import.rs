@@ -929,8 +929,10 @@ fn quarantine_inside_new_media_or_library_refuses() {
     for bad_q in [
         ws.new_file("q"),
         ws.new_file("sub/q"),
+        ws.new_file("nonexistent/../q"),
         ws.lib_file("q"),
         ws.lib_file("2024/q"),
+        ws.lib_file("nonexistent/../q"),
     ] {
         let output = ws.run(
             Failure,
@@ -945,6 +947,127 @@ fn quarantine_inside_new_media_or_library_refuses() {
         assert!(stderr(&output).contains("inside"), "{}", stderr(&output));
         assert_eq!(ws.state(), before);
     }
+}
+
+#[test]
+fn same_new_media_and_library_and_non_dir_args_refuse() {
+    let ws = Workspace::new();
+    let file = photo().jpeg(ws.new_file(format!("{PXL}.jpg")));
+    let quarantine = ws.quarantine();
+    let new = ws.new_media();
+    let lib = ws.library();
+
+    // Same directory for new_media and library
+    let output = ws.run(
+        Failure,
+        [
+            Path::new("import"),
+            Path::new("-Q"),
+            &quarantine,
+            &new,
+            &new,
+        ],
+    );
+    assert!(stderr(&output).contains("inside"), "{}", stderr(&output));
+
+    // File passed where directory expected
+    let output = ws.run(
+        Failure,
+        [
+            Path::new("import"),
+            Path::new("-Q"),
+            &quarantine,
+            &file,
+            &lib,
+        ],
+    );
+    assert!(
+        stderr(&output).contains("not a directory"),
+        "{}",
+        stderr(&output),
+    );
+
+    // Existing file at quarantine path
+    junk(&quarantine);
+    let output = ws.import(Failure);
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output),
+    );
+    fs::remove_file(&quarantine).unwrap();
+
+    // Broken symlink at quarantine path
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.root().join("missing"), &quarantine).unwrap();
+        let output = ws.import(Failure);
+        assert!(
+            stderr(&output).contains("already exists"),
+            "{}",
+            stderr(&output),
+        );
+    }
+}
+
+#[test]
+fn raw_missing_gps_in_subdirectory_preserves_parent() {
+    let ws = Workspace::new();
+    let cover = format!("DCIM/Camera/{PXL}.RAW-01.MP.COVER.jpg");
+    let original = format!("DCIM/Camera/{PXL}.RAW-02.ORIGINAL.dng");
+    photo().gps(40.7, -74.0).jpeg(ws.new_file(&cover));
+    photo().dng(ws.new_file(&original));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: files! {"DCIM/Camera/" => None},
+            library: Tree::new(),
+            quarantine: moved(
+                &before,
+                &[
+                    (
+                        &cover,
+                        &format!(
+                            "confirm/keep/exif-pairs/DCIM/Camera/{PXL}/{PXL}.RAW-01.MP.COVER.jpg"
+                        ),
+                    ),
+                    (
+                        &original,
+                        &format!(
+                            "confirm/keep/exif-pairs/DCIM/Camera/{PXL}/{PXL}.RAW-02.ORIGINAL.dng"
+                        ),
+                    ),
+                ],
+            ),
+        },
+    );
+}
+
+#[test]
+fn tilde_copy_of_raw_cover_with_gps_missing_from_raw_is_quarantined() {
+    let ws = Workspace::new();
+    let cover_tilde = format!("{PXL}.RAW-01.MP.COVER~2.jpg");
+    let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
+    photo().gps(40.7, -74.0).jpeg(ws.new_file(&cover_tilde));
+    photo().dng(ws.new_file(&original));
+
+    ws.assert_import(
+        &[],
+        &[
+            (
+                &cover_tilde,
+                &format!("confirm/keep/exif-pairs/{PXL}/{cover_tilde}"),
+            ),
+            (
+                &original,
+                &format!("confirm/keep/exif-pairs/{PXL}/{original}"),
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -985,6 +1108,20 @@ fn non_utf8_filename_refuses() {
     if fs::write(&bad, b"junk").is_err() {
         return;
     }
+    ws.assert_import_refuses("UTF-8");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_directory_refuses() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let ws = Workspace::new();
+    let bad_dir = ws.new_file(OsStr::from_bytes(b"bad_\xff"));
+    if fs::create_dir(&bad_dir).is_err() {
+        return;
+    }
+    junk(bad_dir.join(".hidden.jpg"));
     ws.assert_import_refuses("UTF-8");
 }
 

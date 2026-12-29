@@ -126,7 +126,7 @@ jobs:
   wheels:
     name: Build a wheel for ${{ matrix.target }}
     if: github.event_name != 'schedule'
-    needs: [lint, deny, tests, version]
+    needs: [lint, deny, tests, msrv, version]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read  # checkout
@@ -192,7 +192,7 @@ jobs:
   sdist:
     name: Build the sdist
     if: github.event_name != 'schedule'
-    needs: [lint, deny, tests, version]
+    needs: [lint, deny, tests, msrv, version]
     runs-on: ubuntu-latest
     permissions:
       contents: read  # checkout

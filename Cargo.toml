@@ -15,7 +15,6 @@ publish = false  # it's distributed via PyPI
 exclude = [".github/", "tests/"]
 
 [dependencies]
-blake3 = "1.8"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 jiff = { version = "1", default-features = false, features = ["std"] }

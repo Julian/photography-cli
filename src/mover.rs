@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 const CHUNK: usize = 1 << 20;
+const COMPARE_CHUNK: usize = 1 << 16;
 
 /// Something went wrong moving a file.
 #[derive(Debug)]
@@ -89,13 +90,13 @@ enum LinkKind {
 
 /// Move a file, refusing to overwrite anything, even across filesystems.
 pub fn move_file(source: &Path, to: &Path) -> Result<(), MoveError> {
+    if lexists(to) {
+        return Err(already_exists(to).into());
+    }
     let parent = to.parent().unwrap_or_else(|| Path::new(""));
     let changed_directories = directories_to_sync(parent);
     fs::create_dir_all(openable(parent))?;
 
-    if lexists(to) {
-        return Err(already_exists(to).into());
-    }
     match link_no_clobber(source, to) {
         Ok(LinkKind::Renamed) => Ok(()),
         Ok(LinkKind::Linked) => remove_source_or_rollback(source, to, |path| fs::remove_file(path)),
@@ -141,24 +142,23 @@ fn link_no_clobber_with(
 ) -> io::Result<LinkKind> {
     match hard_link(from, to) {
         Ok(()) => Ok(LinkKind::Linked),
+        // Hard links aren't supported or allowed here (e.g. FAT/exFAT or
+        // Linux `fs.protected_hardlinks`); fall back to check + rename.
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::AlreadyExists
-                    | io::ErrorKind::CrossesDevices
-                    | io::ErrorKind::NotFound
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
             ) =>
         {
-            Err(error)
-        }
-        // Hard links aren't supported here (e.g. on FAT filesystems).
-        Err(_) => {
             if lexists(to) {
                 return Err(already_exists(to));
             }
             fs::rename(from, to)?;
             Ok(LinkKind::Renamed)
         }
+        Err(error) => Err(error),
     }
 }
 
@@ -284,14 +284,53 @@ fn read_chunks(
     }
 }
 
-/// Hash a whole file.
-fn hash(path: &Path, stop: &AtomicBool) -> io::Result<(u64, blake3::Hash)> {
-    let mut hasher = blake3::Hasher::new();
-    let length = read_chunks(path, stop, |chunk| {
-        hasher.update(chunk);
-        Ok(())
-    })?;
-    Ok((length, hasher.finalize()))
+/// Check whether two files have identical contents byte-for-byte.
+pub fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
+    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
+        return Ok(false);
+    }
+    same_contents_with_stop(left, right, None, &AtomicBool::new(false))
+}
+
+/// Read until the buffer is full or EOF, stopping early if `stop` is set.
+fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8], stop: &AtomicBool) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buffer.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        match reader.read(&mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
+fn same_contents_with_stop(
+    left: &Path,
+    right: &Path,
+    expected_len: Option<u64>,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    let mut left_buffer = vec![0u8; COMPARE_CHUNK];
+    let mut right_buffer = vec![0u8; COMPARE_CHUNK];
+    let mut total = 0u64;
+    loop {
+        let left_read = read_full(&mut left, &mut left_buffer, stop)?;
+        let right_read = read_full(&mut right, &mut right_buffer, stop)?;
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..left_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(expected_len.is_none_or(|expected| total == expected));
+        }
+        total += left_read as u64;
+    }
 }
 
 fn copy_verified(
@@ -333,9 +372,7 @@ fn copy_verified(
     if after.modified().ok() != before.modified().ok() {
         return Err(corrupt("the original was modified while copying"));
     }
-    let (source_length, source_hash) = hash(source, stop)?;
-    let (copy_length, copy_hash) = hash(partial, stop)?;
-    if source_length != written || copy_length != written || source_hash != copy_hash {
+    if !same_contents_with_stop(source, partial, Some(written), stop)? {
         return Err(corrupt("their contents differ"));
     }
     Ok(())
@@ -634,5 +671,51 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&from).unwrap(), b"new");
         assert_eq!(fs::read(&to).unwrap(), b"old");
+    }
+
+    #[test]
+    fn link_no_clobber_does_not_mask_io_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("from");
+        let to = directory.path().join("to");
+        fs::write(&from, b"new").unwrap();
+
+        let io_err = |_: &Path, _: &Path| Err(io::Error::other("disk error"));
+        let error = link_no_clobber_with(&from, &to, io_err).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert!(!lexists(&to));
+    }
+
+    #[test]
+    fn multi_chunk_copy_and_compare() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut data: Vec<u8> = (0..(CHUNK + 4096))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let a = directory.path().join("a.bin");
+        let b = directory.path().join("b.bin");
+        let moved = directory.path().join("moved.bin");
+        fs::write(&a, &data).unwrap();
+        fs::write(&b, &data).unwrap();
+
+        assert!(same_contents(&a, &b).unwrap());
+
+        // Flip a single byte in the second compare chunk.
+        data[COMPARE_CHUNK + 17] ^= 0xFF;
+        fs::write(&b, &data).unwrap();
+        assert!(!same_contents(&a, &b).unwrap());
+
+        // Copy-then-delete across > 1 MiB (multiple CHUNK reads).
+        copy_then_delete(
+            &a,
+            &moved,
+            &[directory.path().to_path_buf()],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!lexists(&a));
+        assert_eq!(fs::metadata(&moved).unwrap().len(), (CHUNK + 4096) as u64);
     }
 }
