@@ -385,12 +385,7 @@ mod tests {
     use super::*;
 
     fn set_mtime(path: &Path, mtime: SystemTime) {
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
+        fs::set_times(path, FileTimes::new().set_modified(mtime)).unwrap();
     }
 
     #[test]

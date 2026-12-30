@@ -301,7 +301,7 @@ impl Siblings {
         Ok(listing
             .raws_by_superstem
             .get(superstem(prefix))
-            .map(|raws| {
+            .map_or_default(|raws| {
                 raws.iter()
                     .filter(|each| {
                         each.file_name()
@@ -311,8 +311,7 @@ impl Siblings {
                     })
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 
     /// Look up a sibling file by name, returning its exact on-disk path (so

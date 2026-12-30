@@ -1,10 +1,8 @@
 [package]
 name = "photography"
-# N.B. this is the version released to PyPI. Tag releases as v<version>.
-#      Versions are YEAR.MONTH.N (with no leading zeros).
 version = "2026.12.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 description = "A CLI for importing to and managing a photography library."
 license = "MIT"
 readme = "README.rst"

@@ -20,7 +20,7 @@ pub enum Kind {
 
 impl Kind {
     /// Identify a file's media kind from its suffix (case-insensitively).
-    pub fn from_suffix(suffix: &str) -> Option<Self> {
+    pub const fn from_suffix(suffix: &str) -> Option<Self> {
         if suffix.eq_ignore_ascii_case(".jpg") || suffix.eq_ignore_ascii_case(".jpeg") {
             Some(Self::Jpeg)
         } else if suffix.eq_ignore_ascii_case(".dng") {

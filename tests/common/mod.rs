@@ -6,7 +6,7 @@
 #![allow(dead_code)] // not every test file uses every helper
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, FileTimes};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -440,12 +440,7 @@ pub fn set_mtime(path: &Path, mtime: Timestamp) {
     } else {
         SystemTime::UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
     };
-    File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(when)
-        .unwrap();
+    fs::set_times(path, FileTimes::new().set_modified(when)).unwrap();
 }
 
 pub fn mtime(path: &Path) -> Timestamp {
