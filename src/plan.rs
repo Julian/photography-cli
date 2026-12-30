@@ -451,9 +451,11 @@ fn decide_pixel_duplicate(
         ));
     }
 
-    // Similar for other Pixel processed files like long exposure which get
-    // named like PXL_20240108_043740102.LONG_EXPOSURE-01.COVER.jpg
-    let replaced = name.replace("01.COVER", "02.ORIGINAL");
+    // Pixel Portrait mode saves a bokeh-blurred `-01.COVER` alongside the
+    // unblurred `-02.ORIGINAL`. (By contrast, `LONG_EXPOSURE` and `ACTION_PAN`
+    // blend multiple burst frames into `-01.COVER` that aren't in
+    // `-02.ORIGINAL`, so we keep both of those.)
+    let replaced = name.replace(".PORTRAIT-01.COVER", ".PORTRAIT-02.ORIGINAL");
     if replaced != name
         && let Some(original) = siblings.find_named(path, &replaced)?
     {

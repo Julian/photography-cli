@@ -54,7 +54,7 @@ Other dotfiles, and anything inside a hidden directory (e.g. ``DCIM/.thumbnails`
     are quarantined into ``confirm/trash/`` (with leading dots stripped so they're easy to see).
 
 Duplicates
-    are trashed. These are Pixel ``~2`` copies, ``*-01.COVER`` files whose ``*-02.ORIGINAL`` exists, JPEGs whose RAW (``.dng``) exists, and files which are already in the library with identical contents.
+    are trashed. These are Pixel ``~2`` copies, ``.PORTRAIT-01.COVER`` files whose ``.PORTRAIT-02.ORIGINAL`` exists (multi-frame modes like ``LONG_EXPOSURE`` and ``ACTION_PAN`` are kept), JPEGs whose RAW (``.dng``) exists, and files which are already in the library with identical contents.
 
 RAW + JPEG pairs where the JPEG has GPS data the RAW is missing
     are quarantined together into ``confirm/keep/exif-pairs/`` so the metadata can be merged.

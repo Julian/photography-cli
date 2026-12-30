@@ -582,15 +582,36 @@ fn multiple_raws_for_one_jpeg_refuses() {
 }
 
 #[test]
-fn long_exposure_cover_is_trashed() {
+fn portrait_cover_is_trashed() {
     let ws = Workspace::new();
-    let cover = format!("{PXL}.LONG_EXPOSURE-01.COVER.jpg");
-    let original = format!("{PXL}.LONG_EXPOSURE-02.ORIGINAL.jpg");
+    let cover = format!("{PXL}.PORTRAIT-01.COVER.jpg");
+    let original = format!("{PXL}.PORTRAIT-02.ORIGINAL.jpg");
     photo().jpeg(ws.new_file(&cover));
     photo().jpeg(ws.new_file(&original));
     ws.assert_import(
         &[(&original, &format!("2024/01/01/{original}"))],
         &[(&cover, &format!("trash/{cover}"))],
+    );
+}
+
+#[test]
+fn long_exposure_and_action_pan_covers_are_kept() {
+    let ws = Workspace::new();
+    let le_cover = format!("{PXL}.LONG_EXPOSURE-01.COVER.jpg");
+    let le_orig = format!("{PXL}.LONG_EXPOSURE-02.ORIGINAL.jpg");
+    let ap_cover = format!("{PXL}.ACTION_PAN-01.COVER.jpg");
+    let ap_orig = format!("{PXL}.ACTION_PAN-02.ORIGINAL.jpg");
+    for name in [&le_cover, &le_orig, &ap_cover, &ap_orig] {
+        photo().jpeg(ws.new_file(name));
+    }
+    ws.assert_import(
+        &[
+            (&le_cover, &format!("2024/01/01/{le_cover}")),
+            (&le_orig, &format!("2024/01/01/{le_orig}")),
+            (&ap_cover, &format!("2024/01/01/{ap_cover}")),
+            (&ap_orig, &format!("2024/01/01/{ap_orig}")),
+        ],
+        &[],
     );
 }
 
