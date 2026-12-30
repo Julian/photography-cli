@@ -30,14 +30,17 @@ const MAX_ENTRIES: u16 = 4096;
 /// Refuse to believe ASCII values longer than this (for the tags we read).
 const MAX_ASCII: u32 = 1024;
 
-/// The bits of EXIF data we look at.
+/// The bits of EXIF / XMP metadata we look at.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Exif {
     pub taken: Option<When>,
     pub gps_tags: BTreeSet<u16>,
+    /// Whether the image's XMP declares an embedded Motion Photo / `MicroVideo`.
+    pub has_motion_photo: bool,
 }
 
-/// Read the EXIF data from a JPEG or TIFF-based (e.g. DNG) file.
+/// Read the EXIF (and Motion Photo XMP) data from a JPEG or TIFF-based
+/// (e.g. DNG) file.
 ///
 /// Files without EXIF data have empty (default) EXIF data, but files which
 /// don't seem to be JPEGs or TIFFs at all are errors.
@@ -54,10 +57,13 @@ pub fn read(path: &Path) -> io::Result<Exif> {
     reader.seek(SeekFrom::Start(0))?;
 
     if magic[..2] == [0xFF, 0xD8] {
-        jpeg_exif_segment(&mut reader)?.map_or_else(
+        let (exif_segment, has_motion_photo) = jpeg_metadata(&mut reader)?;
+        let mut exif = exif_segment.map_or_else(
             || Ok(Exif::default()),
             |segment| parse_tiff(&mut Cursor::new(segment)),
-        )
+        )?;
+        exif.has_motion_photo = has_motion_photo;
+        Ok(exif)
     } else if &magic == b"II*\0" || &magic == b"MM\0*" {
         parse_tiff(&mut reader)
     } else {
@@ -69,9 +75,32 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-/// Find the TIFF structure inside a JPEG's EXIF (APP1) segment, if any.
-fn jpeg_exif_segment<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+/// Whether an XMP packet declares an embedded Motion Photo / `MicroVideo` clip
+/// (covering both modern `MotionPhoto` / `Container:Directory` and legacy
+/// `MicroVideo` Pixel/Android XMP schemas).
+fn xmp_has_motion_photo(xmp: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(xmp);
+    [
+        "MotionPhoto=\"1\"",
+        "MotionPhoto='1'",
+        "MotionPhoto>1<",
+        "MicroVideo=\"1\"",
+        "MicroVideo='1'",
+        "MicroVideo>1<",
+        "Semantic=\"MotionPhoto\"",
+        "Semantic='MotionPhoto'",
+        "Semantic>MotionPhoto<",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// Scan a JPEG's header segments for its EXIF (APP1) TIFF payload and any
+/// Motion Photo XMP declaration.
+fn jpeg_metadata<R: Read + Seek>(reader: &mut R) -> io::Result<(Option<Vec<u8>>, bool)> {
     reader.seek(SeekFrom::Start(2))?; // SOI
+    let mut exif = None;
+    let mut has_motion_photo = false;
     loop {
         let mut byte = [0u8; 1];
         reader.read_exact(&mut byte)?;
@@ -85,7 +114,7 @@ fn jpeg_exif_segment<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Vec<u8
         }
         match marker {
             // Start of scan or end of image: no more metadata.
-            0xDA | 0xD9 => return Ok(None),
+            0xDA | 0xD9 => return Ok((exif, has_motion_photo)),
             // Standalone markers without a length.
             0x01 | 0xD0..=0xD7 => {}
             _ => {
@@ -96,8 +125,15 @@ fn jpeg_exif_segment<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Vec<u8
                 if marker == 0xE1 {
                     let mut segment = vec![0u8; usize::from(length)];
                     reader.read_exact(&mut segment)?;
-                    if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
-                        return Ok(Some(tiff.to_vec()));
+                    if exif.is_none()
+                        && let Some(tiff) = segment.strip_prefix(b"Exif\0\0")
+                    {
+                        exif = Some(tiff.to_vec());
+                    } else if let Some(xmp) =
+                        segment.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
+                        && xmp_has_motion_photo(xmp)
+                    {
+                        has_motion_photo = true;
                     }
                 } else {
                     reader.seek(SeekFrom::Current(i64::from(length)))?;
@@ -248,7 +284,11 @@ fn parse_tiff<R: Read + Seek>(reader: &mut R) -> io::Result<Exif> {
     let taken = date_time_original
         .as_deref()
         .and_then(|date| when::parse_exif(date, offset_time_original.as_deref()));
-    Ok(Exif { taken, gps_tags })
+    Ok(Exif {
+        taken,
+        gps_tags,
+        has_motion_photo: false,
+    })
 }
 
 #[cfg(test)]
@@ -316,6 +356,7 @@ pub mod tests {
             Exif {
                 taken: when::parse_exif("2024:01:08 04:37:40", None),
                 gps_tags: BTreeSet::from([1, 3]),
+                has_motion_photo: false,
             },
         );
     }
@@ -333,28 +374,45 @@ pub mod tests {
         // SOI, an APP0 segment, then SOS.
         let mut data = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, b'J', b'F', 0xFF, 0xDA];
         data.extend([0u8; 16]);
-        assert_eq!(jpeg_exif_segment(&mut Cursor::new(data)).unwrap(), None);
+        assert_eq!(
+            jpeg_metadata(&mut Cursor::new(data)).unwrap(),
+            (None, false)
+        );
     }
 
     #[test]
-    fn jpeg_with_exif() {
+    fn jpeg_with_exif_and_motion_photo_xmp() {
         let tiff = tiff(false, "2024:01:08 04:37:40", &[]);
-        let length = u16::try_from(tiff.len() + 8).unwrap();
-        let mut data = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        data.extend(length.to_be_bytes());
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<rdf:Description GCamera:MotionPhoto=\"1\"/>";
+        let mut data = vec![0xFF, 0xD8];
+        // APP1 EXIF
+        data.extend([0xFF, 0xE1]);
+        data.extend(u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
         data.extend(b"Exif\0\0");
         data.extend(&tiff);
+        // APP1 XMP
+        data.extend([0xFF, 0xE1]);
+        data.extend(u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+        data.extend(xmp);
         data.extend([0xFF, 0xDA]);
         assert_eq!(
-            jpeg_exif_segment(&mut Cursor::new(data)).unwrap(),
-            Some(tiff)
+            jpeg_metadata(&mut Cursor::new(data)).unwrap(),
+            (Some(tiff), true)
         );
+
+        assert!(xmp_has_motion_photo(
+            b"<GCamera:MicroVideo>1</GCamera:MicroVideo>"
+        ));
+        assert!(xmp_has_motion_photo(b"Item:Semantic=\"MotionPhoto\""));
+        assert!(!xmp_has_motion_photo(
+            b"<rdf:Description GCamera:MotionPhoto=\"0\"/>"
+        ));
     }
 
     #[test]
     fn corrupt_jpeg() {
         let data = vec![0xFF, 0xD8, 0x00, 0x01];
-        assert!(jpeg_exif_segment(&mut Cursor::new(data)).is_err());
+        assert!(jpeg_metadata(&mut Cursor::new(data)).is_err());
     }
 
     #[test]
@@ -461,7 +519,7 @@ pub mod tests {
         for _ in 0..20_000 {
             let _ = parse_tiff(&mut Cursor::new(rng.mutate(&big)));
             let _ = parse_tiff(&mut Cursor::new(rng.mutate(&little)));
-            if let Ok(Some(segment)) = jpeg_exif_segment(&mut Cursor::new(rng.mutate(&jpeg))) {
+            if let Ok((Some(segment), _)) = jpeg_metadata(&mut Cursor::new(rng.mutate(&jpeg))) {
                 let _ = parse_tiff(&mut Cursor::new(segment));
             }
         }

@@ -54,7 +54,7 @@ Other dotfiles, and anything inside a hidden directory (e.g. ``DCIM/.thumbnails`
     are quarantined into ``confirm/trash/`` (with leading dots stripped so they're easy to see).
 
 Duplicates
-    are trashed. These are Pixel ``~2`` copies, ``.PORTRAIT-01.COVER`` files whose ``.PORTRAIT-02.ORIGINAL`` exists (multi-frame modes like ``LONG_EXPOSURE`` and ``ACTION_PAN`` are kept), JPEGs whose RAW (``.dng``) exists, and files which are already in the library with identical contents.
+    are trashed. These are Pixel ``~2`` copies, ``.PORTRAIT-01.COVER`` files whose ``.PORTRAIT-02.ORIGINAL`` exists (multi-frame modes like ``LONG_EXPOSURE`` and ``ACTION_PAN`` are kept), still JPEGs whose RAW (``.dng``) exists (Motion Photo JPEGs carrying an embedded video clip are kept alongside the RAW), and files which are already in the library with identical contents.
 
 RAW + JPEG pairs where the JPEG has GPS data the RAW is missing
     are quarantined together into ``confirm/keep/exif-pairs/`` so the metadata can be merged.
@@ -63,7 +63,7 @@ Photos and videos
     are filed by date. Up to three dates are considered:
 
     * the file name (e.g. ``PXL_20240101_123456789.jpg``, ``IMG-20240101-WA0001.jpg``),
-    * the metadata (EXIF ``DateTimeOriginal`` for photos, the ``mvhd`` creation time for MP4/MOV videos),
+    * the metadata (EXIF ``DateTimeOriginal`` for photos; QuickTime ``com.apple.quicktime.creationdate`` or ``mvhd`` creation time for MP4/MOV videos),
     * the file's modification time, unless it's from the last few days (in which case it's probably just when the file was copied).
 
     Files whose names we don't recognize (e.g. ``DSC_1234.JPG``) use just the other two.
@@ -73,8 +73,8 @@ Photos and videos
     If they disagree (or there are none), the file is quarantined into ``keep/``, and a note explains why.
 
     The folder is the calendar date of whichever date was chosen, *in its own time zone*.
-    EXIF dates with an ``OffsetTimeOriginal`` are preferred when they agree with the other dates (so a photo taken at 10pm in New York is filed under that local day, even if its Pixel file name is in UTC).
-    File names, modification times, and EXIF dates without an offset are treated as UTC.
+    Metadata dates with an explicit UTC offset (EXIF ``OffsetTimeOriginal`` or QuickTime ``creationdate``) are preferred when they agree with the other dates (so a photo or QuickTime video taken at 10pm in New York is filed under that local day, even if its Pixel file name is in UTC).
+    File names, modification times, and metadata dates without an offset (including Pixel MP4 ``mvhd`` timestamps) are treated as UTC.
     When checking whether a file is already in the library, the adjacent days (``±1`` day) are also checked for an identical copy.
 
 Files with names starting with a digit, or UUID names

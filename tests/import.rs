@@ -265,6 +265,19 @@ fn uses_video_creation_time() {
     }
 }
 
+/// `QuickTime`'s `com.apple.quicktime.creationdate` carries a local UTC offset,
+/// so an evening video is filed under its local calendar day rather than UTC.
+#[test]
+fn quicktime_video_creation_date_offset_is_respected() {
+    let ws = Workspace::new();
+    video()
+        .created(utc(2024, 1, 9, 3, 0, 0))
+        .quicktime_creation_date("2024-01-08T22:00:00-0500")
+        .mtime(utc(2024, 1, 9, 3, 0, 0))
+        .mp4(ws.new_file("clip.MOV"));
+    ws.assert_import(&[("clip.MOV", "2024/01/08/clip.MOV")], &[]);
+}
+
 #[test]
 fn video_without_creation_time_is_quarantined() {
     let ws = Workspace::new();
@@ -545,6 +558,42 @@ fn raw_missing_gps_data_is_quarantined_with_its_jpeg() {
     let cover = format!("{PXL}.RAW-01.MP.COVER.jpg");
     let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
     photo().gps(40.7, -74.0).jpeg(ws.new_file(&cover));
+    photo().dng(ws.new_file(&original));
+    let pair = format!("confirm/keep/exif-pairs/{PXL}");
+    ws.assert_import(
+        &[],
+        &[
+            (&cover, &format!("{pair}/{cover}")),
+            (&original, &format!("{pair}/{original}")),
+        ],
+    );
+}
+
+#[test]
+fn motion_photo_jpeg_is_kept_alongside_its_raw() {
+    let ws = Workspace::new();
+    let cover = format!("{PXL}.RAW-01.MP.COVER.jpg");
+    let original = format!("{PXL}.RAW-02.ORIGINAL.dng");
+    photo()
+        .gps(40.7, -74.0)
+        .motion_photo()
+        .jpeg(ws.new_file(&cover));
+    photo().gps(40.7, -74.0).dng(ws.new_file(&original));
+    ws.assert_import(
+        &[
+            (&cover, &format!("2024/01/01/{cover}")),
+            (&original, &format!("2024/01/01/{original}")),
+        ],
+        &[],
+    );
+
+    // If the Motion Photo JPEG also has GPS missing from the RAW, both still go
+    // to exif-pairs so the GPS can be merged into the RAW first.
+    let ws = Workspace::new();
+    photo()
+        .gps(40.7, -74.0)
+        .motion_photo()
+        .jpeg(ws.new_file(&cover));
     photo().dng(ws.new_file(&original));
     let pair = format!("confirm/keep/exif-pairs/{PXL}");
     ws.assert_import(

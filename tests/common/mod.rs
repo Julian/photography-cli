@@ -182,6 +182,7 @@ pub struct Photo {
     offset: Option<Vec<u8>>,
     gps: Option<(f64, f64)>,
     gps_direction: bool,
+    motion: bool,
     mtime: Option<Timestamp>,
 }
 
@@ -217,6 +218,12 @@ impl Photo {
     /// Include `GPSImgDirection(Ref)` along with the GPS position.
     pub fn gps_direction(mut self) -> Self {
         self.gps_direction = true;
+        self
+    }
+
+    /// Include an Android/Pixel Motion Photo XMP declaration.
+    pub fn motion_photo(mut self) -> Self {
+        self.motion = true;
         self
     }
 
@@ -271,6 +278,14 @@ impl Photo {
         data.extend([0xFF, 0xE1]);
         data.extend(u16::try_from(segment.len() + 2).unwrap().to_be_bytes());
         data.extend(segment);
+        if self.motion {
+            let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF>\
+                <rdf:Description GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\"/>\
+                </rdf:RDF></x:xmpmeta>";
+            data.extend([0xFF, 0xE1]);
+            data.extend(u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+            data.extend(xmp);
+        }
         data.extend(&JPEG[JPEG_EXIF_AT..]);
         write(path.as_ref(), &data, self.mtime)
     }
@@ -350,6 +365,7 @@ fn mp4_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
 #[derive(Default, Clone)]
 pub struct Video {
     created: Option<Timestamp>,
+    quicktime_creation_date: Option<String>,
     version: u8,
     mtime: Option<Timestamp>,
 }
@@ -362,6 +378,12 @@ pub fn video() -> Video {
 impl Video {
     pub fn created(mut self, created: Timestamp) -> Self {
         self.created = Some(created);
+        self
+    }
+
+    /// Set `QuickTime`'s timezone-aware `com.apple.quicktime.creationdate`.
+    pub fn quicktime_creation_date(mut self, iso8601: impl Into<String>) -> Self {
+        self.quicktime_creation_date = Some(iso8601.into());
         self
     }
 
@@ -403,9 +425,24 @@ impl Video {
         mvhd.extend([0u8; 24]); // pre_defined
         mvhd.extend(2u32.to_be_bytes()); // next_track_ID
 
+        let mut moov = mp4_box(*b"mvhd", &mvhd);
+        if let Some(iso) = &self.quicktime_creation_date {
+            let mut keys = vec![0, 0, 0, 0];
+            keys.extend(1u32.to_be_bytes());
+            keys.extend(mp4_box(*b"mdta", b"com.apple.quicktime.creationdate"));
+            let mut data_payload = 1u32.to_be_bytes().to_vec();
+            data_payload.extend(0u32.to_be_bytes());
+            data_payload.extend(iso.as_bytes());
+            let item = mp4_box(1u32.to_be_bytes(), &mp4_box(*b"data", &data_payload));
+            let mut meta = mp4_box(*b"hdlr", &[0u8; 16]);
+            meta.extend(mp4_box(*b"keys", &keys));
+            meta.extend(mp4_box(*b"ilst", &item));
+            moov.extend(mp4_box(*b"meta", &meta));
+        }
+
         let mut data = mp4_box(*b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
         data.extend(mp4_box(*b"free", unique().as_bytes()));
-        data.extend(mp4_box(*b"moov", &mp4_box(*b"mvhd", &mvhd)));
+        data.extend(mp4_box(*b"moov", &moov));
         write(path.as_ref(), &data, self.mtime)
     }
 }

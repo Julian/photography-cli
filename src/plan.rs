@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use jiff::{Timestamp, civil};
 use walkdir::WalkDir;
 
-use crate::media::{self, GpsReadError, Kind, split_suffix};
+use crate::media::{self, JpegVsRaw, Kind, PairReadError, split_suffix};
 use crate::mover::{lexists, openable, partial_path, same_contents};
 use crate::when::{self, Disagreement, When};
 
@@ -325,15 +325,18 @@ impl Siblings {
     }
 }
 
-fn decide_jpeg_with_raw(path: &Path, raw: PathBuf) -> Result<Effect, Problem> {
-    match media::raw_missing_gps(path, &raw) {
-        Ok(true) => Ok(Effect::RawMissingData { raw }),
-        Ok(false) => Ok(Effect::Duplicated { better: raw }),
-        Err(GpsReadError::Raw(error)) => Err(Problem::new(
+fn decide_jpeg_with_raw(path: &Path, raw: PathBuf) -> Result<Option<Effect>, Problem> {
+    match media::compare_jpeg_and_raw(path, &raw) {
+        Ok(JpegVsRaw::RawMissingGps) => Ok(Some(Effect::RawMissingData { raw })),
+        Ok(JpegVsRaw::Disposable) => Ok(Some(Effect::Duplicated { better: raw })),
+        // A Motion Photo JPEG carries an embedded video clip not in the RAW,
+        // so keep it and let it be imported alongside the RAW.
+        Ok(JpegVsRaw::HasMotionPhoto) => Ok(None),
+        Err(PairReadError::Raw(error)) => Err(Problem::new(
             path,
             format!("Couldn't read {}: {error}", raw.display()),
         )),
-        Err(GpsReadError::Jpeg(error)) => Err(Problem::new(
+        Err(PairReadError::Jpeg(error)) => Err(Problem::new(
             path,
             format!("Couldn't read this file: {error}"),
         )),
@@ -371,8 +374,9 @@ fn decide(
 
     if kind == Kind::Jpeg
         && let Some(raw) = raw_for(path, siblings)?
+        && let Some(effect) = decide_jpeg_with_raw(path, raw)?
     {
-        return decide_jpeg_with_raw(path, raw);
+        return Ok(effect);
     }
 
     let unreadable =
@@ -434,8 +438,10 @@ fn decide_pixel_duplicate(
         {
             let prefix = format!("{real_stem}.RAW-");
             let raws = siblings.raws_with_prefix(path, &prefix)?;
-            if let [raw] = raws.as_slice() {
-                return decide_jpeg_with_raw(path, raw.clone()).map(Some);
+            if let [raw] = raws.as_slice()
+                && let Some(effect) = decide_jpeg_with_raw(path, raw.clone())?
+            {
+                return Ok(Some(effect));
             }
         }
 

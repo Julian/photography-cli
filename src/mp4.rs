@@ -6,11 +6,19 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
+use crate::when::{self, When};
+
 /// Seconds between the MP4 epoch (1904-01-01) and the Unix epoch.
 const MP4_EPOCH_OFFSET: i64 = 2_082_844_800;
 
-/// The creation time from the file's `mvhd` box, if it has one (and it's set).
-pub fn creation_time(path: &Path) -> io::Result<Option<Timestamp>> {
+/// Cap `QuickTime` `keys` entries and metadata values so corrupt files can't OOM.
+const MAX_KEYS: u32 = 4096;
+const MAX_META_VALUE: usize = 1024;
+
+/// The creation time from the file's `QuickTime` `com.apple.quicktime.creationdate`
+/// metadata (if present, preserving its local UTC offset) or its `mvhd` box
+/// (in UTC).
+pub fn creation_time(path: &Path) -> io::Result<Option<When>> {
     let mut reader = BufReader::new(File::open(path)?);
     creation_time_from(&mut reader)
 }
@@ -19,7 +27,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Timestamp>> {
+fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<When>> {
     let end = reader.seek(SeekFrom::End(0))?;
     if end < 8 {
         return Err(invalid("file is too short to be an MP4"));
@@ -47,6 +55,20 @@ fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Times
     let Some((moov_start, moov_end)) = moov else {
         return Ok(None);
     };
+    let mvhd_time = read_mvhd_creation_time(reader, moov_start, moov_end)?;
+    // Prefer a timezone-aware QuickTime `com.apple.quicktime.creationdate` when
+    // present (e.g. Apple `.mov` files), falling back to UTC `mvhd`.
+    if let Ok(Some(local)) = read_quicktime_creation_date(reader, moov_start, moov_end) {
+        return Ok(Some(local));
+    }
+    Ok(mvhd_time.map(When::utc))
+}
+
+fn read_mvhd_creation_time<R: Read + Seek>(
+    reader: &mut R,
+    moov_start: u64,
+    moov_end: u64,
+) -> io::Result<Option<Timestamp>> {
     let Some((mvhd_start, mvhd_end)) = find_box(reader, *b"mvhd", moov_start, moov_end)? else {
         return Ok(None);
     };
@@ -84,6 +106,141 @@ fn creation_time_from<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Times
         .ok()
         .and_then(|seconds| Timestamp::from_second(seconds - MP4_EPOCH_OFFSET).ok());
     Ok(created)
+}
+
+/// Read `com.apple.quicktime.creationdate` from `moov -> meta -> (keys, ilst)`.
+fn read_quicktime_creation_date<R: Read + Seek>(
+    reader: &mut R,
+    moov_start: u64,
+    moov_end: u64,
+) -> io::Result<Option<When>> {
+    let Some((meta_start, meta_end)) = find_box(reader, *b"meta", moov_start, moov_end)? else {
+        return Ok(None);
+    };
+    // ISO BMFF `meta` is a FullBox (4-byte version/flags header), whereas
+    // QuickTime `meta` puts child boxes (`hdlr`, `keys`, `ilst`) directly at
+    // `meta_start`.
+    let children_start = if meta_end - meta_start >= 12 {
+        reader.seek(SeekFrom::Start(meta_start))?;
+        let mut peek = [0u8; 8];
+        reader.read_exact(&mut peek)?;
+        if matches!(&peek[4..8], b"hdlr" | b"keys" | b"ilst") {
+            meta_start
+        } else if peek[0..4] == [0, 0, 0, 0] {
+            meta_start + 4
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let Some((keys_start, keys_end)) = find_box(reader, *b"keys", children_start, meta_end)? else {
+        return Ok(None);
+    };
+    let Some(key_index) = find_key_index(
+        reader,
+        keys_start,
+        keys_end,
+        b"com.apple.quicktime.creationdate",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((ilst_start, ilst_end)) = find_box(reader, *b"ilst", children_start, meta_end)? else {
+        return Ok(None);
+    };
+    let Some(raw) = read_ilst_utf8(reader, ilst_start, ilst_end, key_index)? else {
+        return Ok(None);
+    };
+    Ok(when::parse_iso8601(&raw))
+}
+
+fn find_key_index<R: Read + Seek>(
+    reader: &mut R,
+    keys_start: u64,
+    keys_end: u64,
+    target: &[u8],
+) -> io::Result<Option<u32>> {
+    if keys_end - keys_start < 8 {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(keys_start + 4))?; // skip version + flags
+    let mut count_bytes = [0u8; 4];
+    reader.read_exact(&mut count_bytes)?;
+    let count = u32::from_be_bytes(count_bytes).min(MAX_KEYS);
+    let mut offset = keys_start + 8;
+    for index in 1..=count {
+        if keys_end - offset < 8 {
+            break;
+        }
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header)?;
+        let size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        if size < 8 || offset.checked_add(size).is_none_or(|end| end > keys_end) {
+            break;
+        }
+        let value_len = size - 8;
+        if usize::try_from(value_len).ok() == Some(target.len()) {
+            let mut value = vec![0u8; target.len()];
+            reader.read_exact(&mut value)?;
+            if value == target {
+                return Ok(Some(index));
+            }
+        }
+        offset += size;
+    }
+    Ok(None)
+}
+
+fn read_ilst_utf8<R: Read + Seek>(
+    reader: &mut R,
+    ilst_start: u64,
+    ilst_end: u64,
+    target_index: u32,
+) -> io::Result<Option<String>> {
+    let mut offset = ilst_start;
+    while offset < ilst_end {
+        if ilst_end - offset < 8 {
+            break;
+        }
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; 8];
+        reader.read_exact(&mut header)?;
+        let size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let index = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if size < 8 || offset.checked_add(size).is_none_or(|end| end > ilst_end) {
+            break;
+        }
+        let item_end = offset + size;
+        if index == target_index {
+            let Some((data_start, data_end)) = find_box(reader, *b"data", offset + 8, item_end)?
+            else {
+                return Ok(None);
+            };
+            // `data` payload is 4-byte type indicator + 4-byte locale + UTF-8 value.
+            if data_end - data_start <= 8 {
+                return Ok(None);
+            }
+            let Ok(value_len) = usize::try_from(data_end - data_start - 8) else {
+                return Ok(None);
+            };
+            if value_len > MAX_META_VALUE {
+                return Ok(None);
+            }
+            reader.seek(SeekFrom::Start(data_start + 8))?;
+            let mut bytes = vec![0u8; value_len];
+            reader.read_exact(&mut bytes)?;
+            return Ok(String::from_utf8(bytes).ok());
+        }
+        offset = item_end;
+    }
+    Ok(None)
 }
 
 /// Read the box header at `offset` (bounded by `end`), returning
@@ -186,7 +343,7 @@ mod tests {
         payload.extend([0u8; 92]);
         assert_eq!(
             creation_time_from(&mut Cursor::new(mp4(&payload))).unwrap(),
-            Some(Timestamp::from_second(1_700_000_000).unwrap()),
+            Some(When::utc(Timestamp::from_second(1_700_000_000).unwrap())),
         );
     }
 
@@ -198,7 +355,7 @@ mod tests {
         payload.extend([0u8; 100]);
         assert_eq!(
             creation_time_from(&mut Cursor::new(mp4(&payload))).unwrap(),
-            Some(Timestamp::from_second(1_700_000_000).unwrap()),
+            Some(When::utc(Timestamp::from_second(1_700_000_000).unwrap())),
         );
     }
 
@@ -238,7 +395,7 @@ mod tests {
         data.extend(&mvhd);
         assert_eq!(
             creation_time_from(&mut Cursor::new(data)).unwrap(),
-            Some(Timestamp::from_second(1_700_000_000).unwrap()),
+            Some(When::utc(Timestamp::from_second(1_700_000_000).unwrap())),
         );
     }
 
@@ -278,8 +435,47 @@ mod tests {
 
         assert_eq!(
             creation_time_from(&mut Cursor::new(data)).unwrap(),
-            Some(Timestamp::from_second(1_700_000_000).unwrap()),
+            Some(When::utc(Timestamp::from_second(1_700_000_000).unwrap())),
         );
+    }
+
+    #[test]
+    fn quicktime_creation_date_with_offset() {
+        let mvhd_seconds = u32::try_from(1_704_769_200 + MP4_EPOCH_OFFSET).unwrap(); // 2024-01-09T03:00:00Z
+        let mut mvhd_payload = vec![0, 0, 0, 0];
+        mvhd_payload.extend(mvhd_seconds.to_be_bytes());
+        mvhd_payload.extend([0u8; 92]);
+
+        let mut keys = vec![0, 0, 0, 0]; // version + flags
+        keys.extend(2u32.to_be_bytes()); // 2 keys
+        keys.extend(boxed(*b"mdta", b"com.apple.quicktime.make"));
+        keys.extend(boxed(*b"mdta", b"com.apple.quicktime.creationdate"));
+
+        let mut data_atom_payload = 1u32.to_be_bytes().to_vec(); // UTF-8
+        data_atom_payload.extend(0u32.to_be_bytes()); // locale
+        data_atom_payload.extend(b"2024-01-08T22:00:00-0500");
+        let item = boxed(2u32.to_be_bytes(), &boxed(*b"data", &data_atom_payload));
+
+        for fullbox_meta in [false, true] {
+            let mut meta_payload = if fullbox_meta {
+                vec![0, 0, 0, 0]
+            } else {
+                Vec::new()
+            };
+            meta_payload.extend(boxed(*b"hdlr", &[0u8; 16]));
+            meta_payload.extend(boxed(*b"keys", &keys));
+            meta_payload.extend(boxed(*b"ilst", &item));
+
+            let mut moov = boxed(*b"mvhd", &mvhd_payload);
+            moov.extend(boxed(*b"meta", &meta_payload));
+
+            let mut data = boxed(*b"ftyp", b"qt  \0\0\0\0qt  ");
+            data.extend(boxed(*b"moov", &moov));
+
+            let parsed = creation_time_from(&mut Cursor::new(data)).unwrap().unwrap();
+            assert_eq!(parsed.date(), jiff::civil::date(2024, 1, 8));
+            assert!(parsed.has_offset());
+        }
     }
 
     #[test]
@@ -295,9 +491,26 @@ mod tests {
         payload.extend(u64::MAX.to_be_bytes());
         payload.extend([0u8; 100]);
         let valid = mp4(&payload);
+
+        let mut keys = vec![0, 0, 0, 0];
+        keys.extend(1u32.to_be_bytes());
+        keys.extend(boxed(*b"mdta", b"com.apple.quicktime.creationdate"));
+        let mut data_payload = 1u32.to_be_bytes().to_vec();
+        data_payload.extend(0u32.to_be_bytes());
+        data_payload.extend(b"2024-01-08T22:00:00-0500");
+        let item = boxed(1u32.to_be_bytes(), &boxed(*b"data", &data_payload));
+        let mut meta = boxed(*b"hdlr", &[0u8; 16]);
+        meta.extend(boxed(*b"keys", &keys));
+        meta.extend(boxed(*b"ilst", &item));
+        let mut moov = boxed(*b"mvhd", &payload);
+        moov.extend(boxed(*b"meta", &meta));
+        let mut qt = boxed(*b"ftyp", b"qt  \0\0\0\0qt  ");
+        qt.extend(boxed(*b"moov", &moov));
+
         let mut rng = crate::exif::tests::XorShift(0xF00D);
         for _ in 0..20_000 {
             let _ = creation_time_from(&mut Cursor::new(rng.mutate(&valid)));
+            let _ = creation_time_from(&mut Cursor::new(rng.mutate(&qt)));
         }
     }
 

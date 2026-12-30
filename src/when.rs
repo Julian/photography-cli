@@ -101,16 +101,43 @@ pub fn parse_exif(value: &str, offset: Option<&str>) -> Option<When> {
         s.trim_matches(['\0', ' '])
     }
     let naive = civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", trim(value)).ok()?;
-    let offset = offset.and_then(|offset| parse_offset(trim(offset)));
+    let offset = offset.and_then(|offset| parse_offset(trim(offset), true));
     When::from_civil(naive, offset)
 }
 
-/// Parse an EXIF `OffsetTime*` value, which looks like `+05:00`.
-fn parse_offset(offset: &str) -> Option<Offset> {
-    let bytes = offset.as_bytes();
-    if bytes.len() != 6 || bytes[3] != b':' {
+/// Parse an ISO 8601 datetime such as `2024-01-08T22:00:00-0500` or
+/// `2024-01-08T22:00:00.123-05:00` (as stored in `QuickTime` `creationdate`).
+pub fn parse_iso8601(value: &str) -> Option<When> {
+    let trimmed = value.trim_matches(['\0', ' ', '\t', '\r', '\n']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 19 || !bytes[..19].is_ascii() {
         return None;
     }
+    let naive = civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", &trimmed[..19]).ok()?;
+    let mut rest = &trimmed[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &after_dot[digits..];
+    }
+    let offset = match rest {
+        "" => None,
+        "Z" | "z" => Some(Offset::UTC),
+        other => Some(parse_offset(other, false)?),
+    };
+    When::from_civil(naive, offset)
+}
+
+/// Parse a UTC offset like `+05:00` (or `+0500` when `require_colon` is false).
+fn parse_offset(offset: &str, require_colon: bool) -> Option<Offset> {
+    let bytes = offset.as_bytes();
+    let minute_start = match bytes.len() {
+        6 if bytes[3] == b':' => 4,
+        5 if !require_colon => 3,
+        _ => return None,
+    };
     // N.B. work on bytes, as the value may not be ASCII (so slicing the
     //      string itself could split a character).
     let digits = |range: std::ops::Range<usize>| -> Option<i32> {
@@ -120,7 +147,7 @@ fn parse_offset(offset: &str) -> Option<Offset> {
         })
     };
     let hours = digits(1..3)?;
-    let minutes = digits(4..6)?;
+    let minutes = digits(minute_start..minute_start + 2)?;
     if hours >= 24 || minutes >= 60 {
         return None;
     }
@@ -272,14 +299,46 @@ mod tests {
     }
 
     #[test]
+    fn iso8601_datetimes() {
+        let qt = parse_iso8601("2024-01-08T22:00:00-0500").unwrap();
+        assert_eq!(qt.offset, Some(Offset::from_hours(-5).unwrap()));
+        assert_eq!(qt.date(), civil::date(2024, 1, 8));
+        assert_eq!(qt.instant(), at(2024, 1, 9, 3).instant());
+
+        let with_colon = parse_iso8601("2024-01-09T01:00:00.123+09:00\0").unwrap();
+        assert_eq!(with_colon.offset, Some(Offset::from_hours(9).unwrap()));
+        assert_eq!(with_colon.date(), civil::date(2024, 1, 9));
+
+        let utc_z = parse_iso8601("2024-01-09T03:00:00Z").unwrap();
+        assert_eq!(utc_z.offset, Some(Offset::UTC));
+
+        let naive = parse_iso8601("2024-01-09T03:00:00").unwrap();
+        assert_eq!(naive.offset, None);
+
+        for bad in [
+            "",
+            "2024-01-08",
+            "2024-01-08T22:00:00.",
+            "2024-01-08T22:00:00+2500",
+            "2024-01-08T22:00:00bogus",
+            "é024-01-08T22:00:00-0500",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn fuzz_exif_datetimes_do_not_panic() {
         let mut rng = crate::exif::tests::XorShift(0xDA7E);
         let date = b"2024:01:08 04:37:40";
         let offset = b"-05:00";
+        let iso = b"2024-01-08T22:00:00.123-0500";
         for _ in 0..20_000 {
             let date = String::from_utf8_lossy(&rng.mutate(date)).into_owned();
             let offset = String::from_utf8_lossy(&rng.mutate(offset)).into_owned();
+            let iso = String::from_utf8_lossy(&rng.mutate(iso)).into_owned();
             let _ = parse_exif(&date, Some(&offset));
+            let _ = parse_iso8601(&iso);
         }
     }
 
