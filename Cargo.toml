@@ -1,24 +1,23 @@
 [package]
 name = "photography"
+# N.B. this is the version released to PyPI. Tag releases as v<version>.
+#      Versions are YEAR.MONTH.N (with no leading zeros).
 version = "2026.12.1"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "A CLI for importing to and managing a photography library."
 license = "MIT"
 readme = "README.rst"
 repository = "https://github.com/Julian/photography-cli"
-keywords = ["photography", "photos", "self-hosting", "images"]
-categories = ["command-line-utilities", "multimedia::images"]
 publish = false  # it's distributed via PyPI
-exclude = [".github/", "tests/"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
-ctrlc = { version = "3.4", features = ["termination"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 same-file = "1.0"
-unicode-normalization = "0.1.24"
-uuid = { version = "1.18", default-features = false }
+unicode-normalization = "0.1.26"
+uuid = { version = "1.26", default-features = false }
 walkdir = "3"
 
 [target.'cfg(unix)'.dependencies]
@@ -30,7 +29,9 @@ tempfile = "3"
 [profile.release]
 lto = true
 codegen-units = 1
+panic = "abort"
 strip = true
+trim-paths = "object"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -43,6 +44,7 @@ nursery = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = "allow" # checked by cargo-deny
 unwrap_used = "warn"
+expect_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
