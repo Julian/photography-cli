@@ -73,8 +73,9 @@ Photos and videos
     If they disagree (or there are none), the file is quarantined into ``keep/``, and a note explains why.
 
     The folder is the calendar date of whichever date was chosen, *in its own time zone*.
-    Pixel file names and modification times are in UTC, so (for example) a Pixel photo taken at 10pm in New York is filed under the next day.
-    EXIF dates with an ``OffsetTimeOriginal`` are local (and those without one are treated as UTC).
+    EXIF dates with an ``OffsetTimeOriginal`` are preferred when they agree with the other dates (so a photo taken at 10pm in New York is filed under that local day, even if its Pixel file name is in UTC).
+    File names, modification times, and EXIF dates without an offset are treated as UTC.
+    When checking whether a file is already in the library, the adjacent days (``±1`` day) are also checked for an identical copy.
 
 Files with names starting with a digit, or UUID names
     are quarantined into ``keep/``, since their metadata is often unreliable.

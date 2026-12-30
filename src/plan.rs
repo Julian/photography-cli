@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use jiff::Timestamp;
+use jiff::{Timestamp, civil};
 use walkdir::WalkDir;
 
 use crate::media::{self, GpsReadError, Kind, split_suffix};
@@ -86,14 +86,7 @@ impl Effect {
     pub fn destination(&self, source: &Path, library: &Path, quarantine: &Path) -> PathBuf {
         let name = source.file_name().unwrap_or_default();
         match self {
-            Self::Import { date } => {
-                let date = date.date();
-                library
-                    .join(format!("{:04}", date.year()))
-                    .join(format!("{:02}", date.month()))
-                    .join(format!("{:02}", date.day()))
-                    .join(name)
-            }
+            Self::Import { date } => library_path(library, date.date(), name),
             Self::Trash | Self::Duplicated { .. } => quarantine.join("trash").join(source),
             Self::ManualImport { .. } => quarantine.join("keep").join(source),
             Self::RawMissingData { .. } => {
@@ -162,13 +155,7 @@ impl Plan {
         }
 
         propagate_raw_missing_data(&mut decisions);
-        deduplicate_against_library(
-            &mut decisions,
-            new_media,
-            library,
-            quarantine,
-            &mut problems,
-        );
+        deduplicate_against_library(&mut decisions, library, &mut problems);
         verify_duplicate_chains(&decisions, library, &mut problems);
         let moves = assign_destinations(decisions, new_media, library, quarantine, &mut problems);
 
@@ -492,58 +479,110 @@ fn propagate_raw_missing_data(decisions: &mut BTreeMap<PathBuf, Effect>) {
     }
 }
 
+fn library_path(library: &Path, date: civil::Date, name: &OsStr) -> PathBuf {
+    library
+        .join(format!("{:04}", date.year()))
+        .join(format!("{:02}", date.month()))
+        .join(format!("{:02}", date.day()))
+        .join(name)
+}
+
 /// Things which are already in the library are duplicates (if identical).
+///
+/// We also check the adjacent days (`±1` day) for an identical copy, so photos
+/// previously imported under UTC vs local date are still caught as duplicates.
 fn deduplicate_against_library(
     decisions: &mut BTreeMap<PathBuf, Effect>,
-    new_media: &Path,
     library: &Path,
-    quarantine: &Path,
     problems: &mut Vec<Problem>,
 ) {
     for (path, effect) in decisions {
-        if !matches!(effect, Effect::Import { .. }) {
+        let Effect::Import { date } = *effect else {
             continue;
+        };
+        let name = path.file_name().unwrap_or_default();
+        let target = date.date();
+        let candidates = [
+            (Some(target), true),
+            (target.yesterday().ok(), false),
+            (target.tomorrow().ok(), false),
+        ];
+        for (day, exact) in candidates {
+            let Some(day) = day else { continue };
+            match check_library_copy(path, library_path(library, day, name), exact) {
+                Ok(Some(duplicate)) => {
+                    *effect = duplicate;
+                    break;
+                }
+                Ok(None) => {}
+                Err(problem) => {
+                    problems.push(problem);
+                    break;
+                }
+            }
         }
-        let existing = effect.destination(relative_to(path, new_media), library, quarantine);
-        if !lexists(&existing) {
-            continue;
-        }
-        if fs::symlink_metadata(&existing).is_ok_and(|m| m.is_symlink()) {
-            problems.push(Problem::new(
+    }
+}
+
+fn check_library_copy(
+    path: &Path,
+    existing: PathBuf,
+    exact: bool,
+) -> Result<Option<Effect>, Problem> {
+    let Ok(metadata) = fs::symlink_metadata(&existing) else {
+        return Ok(None);
+    };
+    if metadata.is_symlink() {
+        return if exact {
+            Err(Problem::new(
                 path,
                 format!(
                     "{} already exists in the library, but it's a symlink.",
                     existing.display()
                 ),
-            ));
-            continue;
-        }
-        if same_file::is_same_file(path, &existing).unwrap_or(false) {
-            problems.push(Problem::new(
-                path,
-                format!(
-                    "This is the very same file as {} (which is already in the library, \
-                     e.g. from a hard link or an interrupted move). Check that the copy in \
-                     the library is intact before deleting this one.",
-                    existing.display()
-                ),
-            ));
-            continue;
-        }
-        match existing.is_file().then(|| same_contents(path, &existing)) {
-            Some(Ok(true)) => *effect = Effect::Duplicated { better: existing },
-            Some(Err(error)) => problems.push(Problem::new(
-                path,
-                format!("Couldn't compare to {}: {error}", existing.display()),
-            )),
-            Some(Ok(false)) | None => problems.push(Problem::new(
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    if !metadata.is_file() {
+        return if exact {
+            Err(Problem::new(
                 path,
                 format!(
                     "{} already exists in the library, but it isn't identical to this file.",
                     existing.display()
                 ),
-            )),
-        }
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    if same_file::is_same_file(path, &existing).unwrap_or(false) {
+        return Err(Problem::new(
+            path,
+            format!(
+                "This is the very same file as {} (which is already in the library, \
+                 e.g. from a hard link or an interrupted move). Check that the copy in \
+                 the library is intact before deleting this one.",
+                existing.display()
+            ),
+        ));
+    }
+    match same_contents(path, &existing) {
+        Ok(true) => Ok(Some(Effect::Duplicated { better: existing })),
+        Ok(false) if exact => Err(Problem::new(
+            path,
+            format!(
+                "{} already exists in the library, but it isn't identical to this file.",
+                existing.display()
+            ),
+        )),
+        Ok(false) => Ok(None),
+        Err(error) => Err(Problem::new(
+            path,
+            format!("Couldn't compare to {}: {error}", existing.display()),
+        )),
     }
 }
 

@@ -19,23 +19,24 @@ const MTIME_TRUST_WINDOW: SignedDuration = SignedDuration::from_hours(72);
 /// time zones, and somewhere has probably introduced naive datetimes.
 const DATE_TOLERANCE: SignedDuration = SignedDuration::from_hours(24);
 
-/// A point in time together with the UTC offset it was recorded in.
+/// A point in time together with the UTC offset it was recorded in (if known).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct When {
     instant: Timestamp,
-    offset: Offset,
+    offset: Option<Offset>,
 }
 
 impl When {
     pub const fn utc(instant: Timestamp) -> Self {
         Self {
             instant,
-            offset: Offset::UTC,
+            offset: None,
         }
     }
 
-    pub fn from_civil(datetime: civil::DateTime, offset: Offset) -> Option<Self> {
+    pub fn from_civil(datetime: civil::DateTime, offset: Option<Offset>) -> Option<Self> {
         offset
+            .unwrap_or(Offset::UTC)
             .to_timestamp(datetime)
             .ok()
             .map(|instant| Self { instant, offset })
@@ -45,14 +46,26 @@ impl When {
         self.instant
     }
 
+    pub const fn has_offset(self) -> bool {
+        self.offset.is_some()
+    }
+
     pub fn date(self) -> civil::Date {
-        self.offset.to_datetime(self.instant).date()
+        self.offset
+            .unwrap_or(Offset::UTC)
+            .to_datetime(self.instant)
+            .date()
     }
 }
 
 impl fmt::Display for When {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.instant.display_with_offset(self.offset))
+        write!(
+            f,
+            "{}",
+            self.instant
+                .display_with_offset(self.offset.unwrap_or(Offset::UTC))
+        )
     }
 }
 
@@ -88,9 +101,7 @@ pub fn parse_exif(value: &str, offset: Option<&str>) -> Option<When> {
         s.trim_matches(['\0', ' '])
     }
     let naive = civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", trim(value)).ok()?;
-    let offset = offset
-        .and_then(|offset| parse_offset(trim(offset)))
-        .unwrap_or(Offset::UTC);
+    let offset = offset.and_then(|offset| parse_offset(trim(offset)));
     When::from_civil(naive, offset)
 }
 
@@ -132,7 +143,7 @@ fn parse_filename(ymd: &str, time_and_rest: &str, now: Timestamp) -> Option<When
         .then(|| civil::Time::strptime("%H%M%S", &time[..6]).ok())
         .flatten()
         .unwrap_or(civil::Time::MIN);
-    plausible(When::from_civil(date.to_datetime(time), Offset::UTC), now)
+    plausible(When::from_civil(date.to_datetime(time), None), now)
 }
 
 /// The given datetime, if it's a plausible time for a photo to be taken.
@@ -181,23 +192,34 @@ pub fn select(
         .flatten()
         .collect();
     dates.sort_by_key(|when| when.instant());
-    match dates.as_slice() {
-        [] => Err(None),
-        [date] => Ok(*date),
+    let chosen = match dates.as_slice() {
+        [] => return Err(None),
+        [date] => *date,
         [earliest, .., latest] => {
             // Trust path dates a lot
             if from_path.is_some_and(|path| earliest.instant() == path.instant()) {
-                Ok(*earliest)
+                *earliest
             } else if latest.instant().duration_since(earliest.instant()) > DATE_TOLERANCE {
-                Err(Some(Disagreement {
+                return Err(Some(Disagreement {
                     path: from_path,
                     metadata: from_metadata,
                     mtime: from_mtime,
-                }))
+                }));
             } else {
-                Ok(*earliest)
+                *earliest
             }
         }
+    };
+    // If EXIF gave an explicit UTC offset and agrees with the chosen date,
+    // prefer it so evening photos are filed under their local calendar day
+    // rather than UTC (e.g. from a Pixel filename or mtime).
+    if let Some(metadata) = from_metadata
+        && metadata.has_offset()
+        && metadata.instant().duration_since(chosen.instant()).abs() <= DATE_TOLERANCE
+    {
+        Ok(metadata)
+    } else {
+        Ok(chosen)
     }
 }
 
@@ -207,7 +229,7 @@ mod tests {
 
     fn at_hms(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> When {
         let dt = civil::DateTime::new(year, month, day, hour, minute, second, 0).unwrap();
-        When::from_civil(dt, Offset::UTC).unwrap()
+        When::from_civil(dt, None).unwrap()
     }
 
     fn at(year: i16, month: i8, day: i8, hour: i8) -> When {
@@ -221,14 +243,14 @@ mod tests {
             Some(at_hms(2024, 1, 8, 4, 37, 40)),
         );
         let with_offset = parse_exif("2024:01:08 22:00:00\0", Some("-05:00")).unwrap();
-        assert_eq!(with_offset.offset, Offset::from_hours(-5).unwrap());
+        assert_eq!(with_offset.offset, Some(Offset::from_hours(-5).unwrap()));
         assert_eq!(with_offset.instant(), at(2024, 1, 9, 3).instant());
         assert_eq!(parse_exif("0000:00:00 00:00:00", None), None);
         assert_eq!(parse_exif("2024-01-08T04:37:40", None), None);
         for bad in ["+1:00", "+01:99", "+25:00", "-24:00", "+00:60"] {
             assert_eq!(
                 parse_exif("2024:01:08 04:37:40", Some(bad)).unwrap().offset,
-                Offset::UTC,
+                None,
                 "{bad:?}",
             );
         }
@@ -245,7 +267,7 @@ mod tests {
             "+٠٠:٠٠",
         ] {
             let parsed = parse_exif("2024:01:08 04:37:40", Some(offset)).unwrap();
-            assert_eq!(parsed.offset, Offset::UTC, "{offset:?}");
+            assert_eq!(parsed.offset, None, "{offset:?}");
         }
     }
 
@@ -337,6 +359,45 @@ mod tests {
                 now,
             ),
             Err(None)
+        );
+        // Pixel UTC filename + local EXIF offset prefers the local calendar day
+        // (both on an exact tie and with a 1-second rounding difference).
+        let ny_exif = parse_exif("2024:01:08 22:00:00", Some("-05:00")).unwrap();
+        assert_eq!(
+            select("PXL_20240109_030000123", Some(ny_exif), None, now)
+                .unwrap()
+                .date(),
+            civil::date(2024, 1, 8),
+        );
+        let ny_exif_rounded = parse_exif("2024:01:08 22:00:01", Some("-05:00")).unwrap();
+        assert_eq!(
+            select("PXL_20240109_030000900", Some(ny_exif_rounded), None, now)
+                .unwrap()
+                .date(),
+            civil::date(2024, 1, 8),
+        );
+        let tokyo_exif = parse_exif("2024:01:09 01:00:00", Some("+09:00")).unwrap();
+        assert_eq!(
+            select("PXL_20240108_160000123", Some(tokyo_exif), None, now)
+                .unwrap()
+                .date(),
+            civil::date(2024, 1, 9),
+        );
+        // Local IMG_ filename at 1am UTC-5 does not double-subtract the offset.
+        let ny_1am = parse_exif("2024:01:09 01:00:00", Some("-05:00")).unwrap();
+        assert_eq!(
+            select("IMG_20240109_010000", Some(ny_1am), None, now)
+                .unwrap()
+                .date(),
+            civil::date(2024, 1, 9),
+        );
+        // Earlier filename still wins over a much later EXIF even with an offset.
+        let later_exif = parse_exif("2024:03:01 12:00:00", Some("-05:00")).unwrap();
+        assert_eq!(
+            select("PXL_20240101_120000000", Some(later_exif), None, now)
+                .unwrap()
+                .date(),
+            civil::date(2024, 1, 1),
         );
     }
 }

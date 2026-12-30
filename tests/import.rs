@@ -119,6 +119,98 @@ fn exif_offset_is_respected() {
     ws.assert_import(&[("DSC_0002.jpg", "2023/05/06/DSC_0002.jpg")], &[]);
 }
 
+/// A Pixel photo taken at 10pm UTC-5 has a next-day UTC filename, but EXIF's
+/// `OffsetTimeOriginal` tells us the local day.
+#[test]
+fn pixel_evening_photo_uses_local_exif_date() {
+    let ws = Workspace::new();
+    let name = "PXL_20240109_030000123.jpg";
+    photo()
+        .taken_raw("2024:01:08 22:00:00")
+        .offset("-05:00")
+        .jpeg(ws.new_file(name));
+    ws.assert_import(&[(name, &format!("2024/01/08/{name}"))], &[]);
+}
+
+/// An identical file already in the library on an adjacent day (e.g. filed
+/// under UTC vs local date, even across a year boundary) is caught as a
+/// duplicate and trashed.
+#[test]
+fn already_imported_on_adjacent_day_is_trashed() {
+    // Copy already in library on the next day (old UTC date 2024/01/09),
+    // while the new import targets local date 2024/01/08.
+    let ws = Workspace::new();
+    let name = "PXL_20240109_030000123.jpg";
+    let new_photo = photo()
+        .taken_raw("2024:01:08 22:00:00")
+        .offset("-05:00")
+        .jpeg(ws.new_file(name));
+    let existing = ws.lib_file(format!("2024/01/09/{name}"));
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::copy(&new_photo, &existing).unwrap();
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: moved(&before, &[(name, &format!("2024/01/09/{name}"))]),
+            quarantine: moved(&before, &[(name, &format!("trash/{name}"))]),
+        },
+    );
+
+    // Same across a year boundary (2023/12/31 in library vs 2024/01/01 target).
+    let ws = Workspace::new();
+    let name = "PXL_20240101_010000123.jpg";
+    let new_photo = photo().jpeg(ws.new_file(name));
+    let existing = ws.lib_file(format!("2023/12/31/{name}"));
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::copy(&new_photo, &existing).unwrap();
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: moved(&before, &[(name, &format!("2023/12/31/{name}"))]),
+            quarantine: moved(&before, &[(name, &format!("trash/{name}"))]),
+        },
+    );
+}
+
+/// A *different* file with the same name on an adjacent day is not a duplicate.
+#[test]
+fn different_file_on_adjacent_day_is_still_imported() {
+    let ws = Workspace::new();
+    photo()
+        .taken_raw("2024:01:08 12:00:00")
+        .mtime(recently())
+        .jpeg(ws.lib_file("2024/01/08/DSC_0001.jpg"));
+    let existing_hash = common::contents(&ws.lib_file("2024/01/08/DSC_0001.jpg"));
+    photo()
+        .taken_raw("2024:01:09 12:00:00")
+        .mtime(recently())
+        .jpeg(ws.new_file("DSC_0001.jpg"));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    let mut expected_library = moved(&before, &[("DSC_0001.jpg", "2024/01/09/DSC_0001.jpg")]);
+    expected_library.insert("2024/01/08/DSC_0001.jpg".to_owned(), Some(existing_hash));
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: expected_library,
+            quarantine: Tree::new(),
+        },
+    );
+}
+
 #[test]
 fn non_ascii_exif_offsets_are_ignored() {
     let ws = Workspace::new();
