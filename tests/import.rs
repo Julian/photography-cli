@@ -508,6 +508,72 @@ fn lonely_tilde_copy_refuses_to_import_anything() {
 }
 
 #[test]
+fn tilde_copy_whose_original_is_already_in_library_is_trashed() {
+    // Original already in library on the same day.
+    let ws = Workspace::new();
+    let orig = format!("{PXL}.MP.jpg");
+    let copy = format!("{PXL}.MP~2.jpg");
+    let lib_orig = photo().jpeg(ws.lib_file(format!("2024/01/01/{orig}")));
+    let lib_hash = common::contents(&lib_orig);
+    photo().jpeg(ws.new_file(&copy));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: files! {format!("2024/01/01/{orig}") => Some(lib_hash)},
+            quarantine: moved(&before, &[(&copy, &format!("trash/{copy}"))]),
+        },
+    );
+
+    // Original already in library on an adjacent day (e.g. UTC vs local date).
+    let ws = Workspace::new();
+    let orig = "PXL_20240109_030000123.MP.jpg";
+    let copy = "PXL_20240109_030000123.MP~2.jpg";
+    let lib_orig = photo().jpeg(ws.lib_file(format!("2024/01/09/{orig}")));
+    let lib_hash = common::contents(&lib_orig);
+    photo()
+        .taken_raw("2024:01:08 22:00:00")
+        .offset("-05:00")
+        .jpeg(ws.new_file(copy));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: files! {format!("2024/01/09/{orig}") => Some(lib_hash)},
+            quarantine: moved(&before, &[(copy, &format!("trash/{copy}"))]),
+        },
+    );
+
+    // RAW-02.ORIGINAL.dng already in library -> disposable RAW-01.COVER~2.jpg trashed.
+    let ws = Workspace::new();
+    let raw = format!("{PXL}.RAW-02.ORIGINAL.dng");
+    let cover_tilde = format!("{PXL}.RAW-01.MP.COVER~2.jpg");
+    let lib_raw = photo().dng(ws.lib_file(format!("2024/01/01/{raw}")));
+    let lib_hash = common::contents(&lib_raw);
+    photo().jpeg(ws.new_file(&cover_tilde));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: files! {format!("2024/01/01/{raw}") => Some(lib_hash)},
+            quarantine: moved(&before, &[(&cover_tilde, &format!("trash/{cover_tilde}"))]),
+        },
+    );
+}
+
+#[test]
 fn raw_is_preferred_over_its_jpeg() {
     let ws = Workspace::new();
     let cover = format!("{PXL}.RAW-01.MP.COVER.jpg");

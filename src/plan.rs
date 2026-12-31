@@ -146,7 +146,7 @@ impl Plan {
         let mut problems = Vec::new();
 
         for path in walk_files(new_media, &mut problems) {
-            match decide(&path, new_media, now, &mut siblings) {
+            match decide(&path, new_media, library, now, &mut siblings) {
                 Ok(effect) => {
                     decisions.insert(path, effect);
                 }
@@ -346,6 +346,7 @@ fn decide_jpeg_with_raw(path: &Path, raw: PathBuf) -> Result<Option<Effect>, Pro
 fn decide(
     path: &Path,
     root: &Path,
+    library: &Path,
     now: Timestamp,
     siblings: &mut Siblings,
 ) -> Result<Effect, Problem> {
@@ -368,7 +369,9 @@ fn decide(
         ));
     };
 
-    if let Some(effect) = decide_pixel_duplicate(path, name, stem, suffix, kind, siblings)? {
+    if let Some(effect) =
+        decide_pixel_duplicate(path, name, stem, suffix, kind, library, now, siblings)?
+    {
         return Ok(effect);
     }
 
@@ -379,6 +382,18 @@ fn decide(
         return Ok(effect);
     }
 
+    Ok(match select_date(path, stem, kind, now)? {
+        Ok(date) => Effect::Import { date },
+        Err(reason) => Effect::ManualImport { reason },
+    })
+}
+
+fn select_date(
+    path: &Path,
+    stem: &str,
+    kind: Kind,
+    now: Timestamp,
+) -> Result<Result<When, Option<Disagreement>>, Problem> {
     let unreadable =
         |error: io::Error| Problem::new(path, format!("Couldn't read this file: {error}"));
     let metadata = kind.metadata_datetime(path).map_err(unreadable)?;
@@ -386,11 +401,7 @@ fn decide(
         .and_then(|m| m.modified())
         .map_err(unreadable)?;
     let mtime = Timestamp::try_from(mtime).ok().map(When::utc);
-
-    Ok(match when::select(stem, metadata, mtime, now) {
-        Ok(date) => Effect::Import { date },
-        Err(reason) => Effect::ManualImport { reason },
-    })
+    Ok(when::select(stem, metadata, mtime, now))
 }
 
 fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
@@ -411,12 +422,15 @@ fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_pixel_duplicate(
     path: &Path,
     name: &str,
     stem: &str,
     suffix: &str,
     kind: Kind,
+    library: &Path,
+    now: Timestamp,
     siblings: &mut Siblings,
 ) -> Result<Option<Effect>, Problem> {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -445,13 +459,43 @@ fn decide_pixel_duplicate(
             }
         }
 
+        // The original may already have been imported into the library in an
+        // earlier run (on this day or an adjacent day).
+        if let Ok(when) = select_date(path, stem, kind, now)? {
+            if let Some(original) = find_in_library(path, library, when.date(), &expected)? {
+                return Ok(Some(Effect::Duplicated { better: original }));
+            }
+            if kind == Kind::Jpeg
+                && let Some((real_stem, _)) = base.rsplit_once(".RAW-")
+            {
+                let prefix = format!("{real_stem}.RAW-");
+                for day in adjacent_days(when.date()) {
+                    let day_dir = library_day(library, day);
+                    if !day_dir.is_dir() {
+                        continue;
+                    }
+                    let raws = siblings.raws_with_prefix(&day_dir.join(name), &prefix)?;
+                    if let [raw] = raws.as_slice()
+                        && matches!(
+                            media::compare_jpeg_and_raw(path, raw),
+                            Ok(JpegVsRaw::Disposable)
+                        )
+                    {
+                        return Ok(Some(Effect::Duplicated {
+                            better: raw.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+
         return Err(Problem::new(
             path,
             format!(
                 "{name} looks like a tilde-suffixed Google Camera file, but {} doesn't exist \
-                 alongside it. Perhaps we should quarantine these files for manual inspection \
-                 to decide if they should be imported as the best we've got, though it would \
-                 be good to understand when it's possible for this to happen.",
+                 alongside it or in the library. Perhaps we should quarantine these files for \
+                 manual inspection to decide if they should be imported as the best we've got, \
+                 though it would be good to understand when it's possible for this to happen.",
                 join(parent, expected).display(),
             ),
         ));
@@ -462,12 +506,64 @@ fn decide_pixel_duplicate(
     // blend multiple burst frames into `-01.COVER` that aren't in
     // `-02.ORIGINAL`, so we keep both of those.)
     let replaced = name.replace(".PORTRAIT-01.COVER", ".PORTRAIT-02.ORIGINAL");
-    if replaced != name
-        && let Some(original) = siblings.find_named(path, &replaced)?
-    {
-        return Ok(Some(Effect::Duplicated { better: original }));
+    if replaced != name {
+        if let Some(original) = siblings.find_named(path, &replaced)? {
+            return Ok(Some(Effect::Duplicated { better: original }));
+        }
+        if let Ok(when) = select_date(path, stem, kind, now)?
+            && let Some(original) = find_in_library(path, library, when.date(), &replaced)?
+        {
+            return Ok(Some(Effect::Duplicated { better: original }));
+        }
     }
 
+    Ok(None)
+}
+
+fn adjacent_days(date: civil::Date) -> impl Iterator<Item = civil::Date> {
+    [Some(date), date.yesterday().ok(), date.tomorrow().ok()]
+        .into_iter()
+        .flatten()
+}
+
+fn library_day(library: &Path, date: civil::Date) -> PathBuf {
+    library
+        .join(format!("{:04}", date.year()))
+        .join(format!("{:02}", date.month()))
+        .join(format!("{:02}", date.day()))
+}
+
+fn library_path(library: &Path, date: civil::Date, name: &OsStr) -> PathBuf {
+    library_day(library, date).join(name)
+}
+
+/// Look for an existing regular file named `expected` in `library` on `date`
+/// or an adjacent (`±1`) day.
+fn find_in_library(
+    path: &Path,
+    library: &Path,
+    date: civil::Date,
+    expected: &str,
+) -> Result<Option<PathBuf>, Problem> {
+    let expected = OsStr::new(expected);
+    for day in adjacent_days(date) {
+        let candidate = library_path(library, day, expected);
+        if !fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if same_file::is_same_file(path, &candidate).unwrap_or(false) {
+            return Err(Problem::new(
+                path,
+                format!(
+                    "This is the very same file as {} (which is already in the library, \
+                     e.g. from a hard link or an interrupted move). Check that the copy in \
+                     the library is intact before deleting this one.",
+                    candidate.display()
+                ),
+            ));
+        }
+        return Ok(Some(candidate));
+    }
     Ok(None)
 }
 
@@ -485,14 +581,6 @@ fn propagate_raw_missing_data(decisions: &mut BTreeMap<PathBuf, Effect>) {
             *effect = Effect::RawMissingData { raw };
         }
     }
-}
-
-fn library_path(library: &Path, date: civil::Date, name: &OsStr) -> PathBuf {
-    library
-        .join(format!("{:04}", date.year()))
-        .join(format!("{:02}", date.month()))
-        .join(format!("{:02}", date.day()))
-        .join(name)
 }
 
 /// Things which are already in the library are duplicates (if identical).
