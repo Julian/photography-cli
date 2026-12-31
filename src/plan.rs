@@ -435,13 +435,18 @@ fn decide_pixel_duplicate(
 ) -> Result<Option<Effect>, Problem> {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
 
-    // Undocumented Pixel Camera behavior to make `~2.jpg` images occasionally.
+    // Undocumented Pixel Camera behavior to make `~2.jpg` (or double-suffixed
+    // `foo.LS.mp4~2.mp4`) copies occasionally.
     if let Some((base, tilde)) = stem.rsplit_once('~')
         && !base.is_empty()
         && !tilde.is_empty()
         && tilde.bytes().all(|byte| byte.is_ascii_digit())
     {
-        let expected = format!("{base}{suffix}");
+        let expected = if Kind::from_name(base) == Some(kind) {
+            base.to_owned()
+        } else {
+            format!("{base}{suffix}")
+        };
         if let Some(original) = siblings.find_named(path, &expected)? {
             return Ok(Some(Effect::Duplicated { better: original }));
         }

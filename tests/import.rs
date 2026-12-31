@@ -571,6 +571,35 @@ fn tilde_copy_whose_original_is_already_in_library_is_trashed() {
             quarantine: moved(&before, &[(&cover_tilde, &format!("trash/{cover_tilde}"))]),
         },
     );
+
+    // Double-suffixed video copy (`foo.RAW.LS.mp4~2.mp4`) whose original
+    // (`foo.RAW.LS.mp4`) is alongside it or already in the library.
+    let ws = Workspace::new();
+    let orig = "PXL_20241013_132430566.RAW.LS.mp4";
+    let copy = "PXL_20241013_132430566.RAW.LS.mp4~2.mp4";
+    video().mp4(ws.new_file(orig));
+    video().mp4(ws.new_file(copy));
+    ws.assert_import(
+        &[(orig, &format!("2024/10/13/{orig}"))],
+        &[(copy, &format!("trash/{copy}"))],
+    );
+
+    let ws = Workspace::new();
+    let lib_orig = video().mp4(ws.lib_file(format!("2024/10/13/{orig}")));
+    let lib_hash = common::contents(&lib_orig);
+    video().mp4(ws.new_file(copy));
+    let before = ws.snapshot();
+
+    ws.import(Success);
+
+    assert_eq!(
+        ws.state(),
+        State {
+            new: Tree::new(),
+            library: files! {format!("2024/10/13/{orig}") => Some(lib_hash)},
+            quarantine: moved(&before, &[(copy, &format!("trash/{copy}"))]),
+        },
+    );
 }
 
 #[test]
