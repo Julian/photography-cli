@@ -61,12 +61,21 @@ fn prints_each_move() {
         format!(
             "{} -> {}",
             pxl1.display(),
-            ws.lib_file(format!("2024/01/01/{PXL}.jpg")).display(),
+            ws.library()
+                .join("2024")
+                .join("01")
+                .join("01")
+                .join(format!("{PXL}.jpg"))
+                .display(),
         ),
         format!(
             "{} -> {}",
             pxl2.display(),
-            ws.lib_file("2024/01/02/PXL_20240102_000000000.jpg")
+            ws.library()
+                .join("2024")
+                .join("01")
+                .join("02")
+                .join("PXL_20240102_000000000.jpg")
                 .display(),
         ),
     ];
