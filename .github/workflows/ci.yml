@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        run: rustup update stable --no-self-update
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
@@ -57,6 +59,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        run: rustup update stable --no-self-update
       - name: Install cargo-deny
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,6 +90,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        run: rustup update stable --no-self-update
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
@@ -109,8 +115,8 @@ jobs:
       - id: msrv
         name: Install the MSRV
         run: |
-          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
-          rustup toolchain install "$msrv" --profile minimal
+          msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - name: Check
         env:
@@ -126,6 +132,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        run: rustup update stable --no-self-update
       - name: Check Cargo.lock is up to date with the version
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Check the tag matches the version in Cargo.toml
@@ -177,6 +185,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        if: runner.os != 'Linux'
+        run: rustup update stable --no-self-update
       - name: Build the wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
@@ -217,6 +228,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Update Rust
+        run: rustup update stable --no-self-update
       - name: Build the sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
