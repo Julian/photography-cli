@@ -457,7 +457,6 @@ pub fn junk(path: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Write some junk with the given mtime.
-#[cfg(unix)]
 pub fn junk_with_mtime(path: impl AsRef<Path>, mtime: Timestamp) -> PathBuf {
     let path = junk(path);
     set_mtime(&path, mtime);
@@ -516,10 +515,8 @@ fn walk(root: &Path, directory: &Path, result: &mut Tree) {
         let relative = path
             .strip_prefix(root)
             .unwrap()
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+            .to_string_lossy()
+            .into_owned();
         let metadata = fs::symlink_metadata(&path).unwrap();
         if metadata.is_symlink() {
             let target = fs::read_link(&path).unwrap();

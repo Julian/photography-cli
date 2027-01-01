@@ -15,13 +15,11 @@ publish = false  # it's distributed via PyPI
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 ctrlc = { version = "3.5", features = ["termination"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
+rustix = { version = "1", features = ["fs"] }
 same-file = "1.0"
 unicode-normalization = "0.1.26"
 uuid = { version = "1.26", default-features = false }
 walkdir = "3"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"

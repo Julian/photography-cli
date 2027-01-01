@@ -7,8 +7,8 @@ use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp, civil};
 
 use crate::common::{
-    self, Failure, PXL, State, Success, Tree, Workspace, files, junk, moved, mtime, photo,
-    recently, run_in, stderr, stdout, tree, utc, video,
+    self, Failure, PXL, State, Success, Tree, Workspace, files, junk, junk_with_mtime, moved,
+    mtime, photo, recently, run_in, stderr, stdout, tree, utc, video,
 };
 
 fn naive(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> civil::DateTime {
@@ -1052,7 +1052,6 @@ fn hard_link_in_library_refuses() {
     ws.assert_import_refuses("same file");
 }
 
-#[cfg(unix)]
 #[test]
 fn symlinks_in_new_media_refuse() {
     let ws = Workspace::new();
@@ -1062,7 +1061,6 @@ fn symlinks_in_new_media_refuse() {
 }
 
 /// The real file mustn't be trashed as a "duplicate" of a link to itself.
-#[cfg(unix)]
 #[test]
 fn symlink_in_library_refuses() {
     let ws = Workspace::new();
@@ -1075,7 +1073,6 @@ fn symlink_in_library_refuses() {
 }
 
 /// A directory on a different filesystem than the workspace, if there is one.
-#[cfg(unix)]
 fn other_filesystem(than: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let device = fs::metadata(than).unwrap().dev();
@@ -1086,7 +1083,6 @@ fn other_filesystem(than: &Path) -> Option<std::path::PathBuf> {
         .find(|candidate| fs::metadata(candidate).is_ok_and(|m| m.is_dir() && m.dev() != device))
 }
 
-#[cfg(unix)]
 #[test]
 fn imports_across_filesystems() {
     let ws = Workspace::new();
@@ -1109,7 +1105,7 @@ fn imports_across_filesystems() {
     let when = utc(2024, 1, 1, 20, 9, 10);
     let name = format!("{PXL}.jpg");
     photo().mtime(when).jpeg(ws.new_file(&name));
-    common::junk_with_mtime(ws.new_file("sub/.DS_Store"), when);
+    junk_with_mtime(ws.new_file("sub/.DS_Store"), when);
     let before = ws.snapshot();
 
     ws.import(Success);
@@ -1262,16 +1258,13 @@ fn same_new_media_and_library_and_non_dir_args_refuse() {
     fs::remove_file(&quarantine).unwrap();
 
     // Broken symlink at quarantine path
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(ws.root().join("missing"), &quarantine).unwrap();
-        let output = ws.import(Failure);
-        assert!(
-            stderr(&output).contains("already exists"),
-            "{}",
-            stderr(&output),
-        );
-    }
+    std::os::unix::fs::symlink(ws.root().join("missing"), &quarantine).unwrap();
+    let output = ws.import(Failure);
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output),
+    );
 }
 
 #[test]
@@ -1360,7 +1353,6 @@ fn tilde_unknown_extension_is_refused_not_trashed() {
     ws.assert_import_refuses(&weird);
 }
 
-#[cfg(unix)]
 #[test]
 fn non_utf8_filename_refuses() {
     use std::ffi::OsStr;
@@ -1375,7 +1367,6 @@ fn non_utf8_filename_refuses() {
     ws.assert_import_refuses("UTF-8");
 }
 
-#[cfg(unix)]
 #[test]
 fn non_utf8_directory_refuses() {
     use std::ffi::OsStr;
@@ -1389,7 +1380,6 @@ fn non_utf8_directory_refuses() {
     ws.assert_import_refuses("UTF-8");
 }
 
-#[cfg(unix)]
 #[test]
 fn fifo_in_new_media_refuses() {
     let ws = Workspace::new();

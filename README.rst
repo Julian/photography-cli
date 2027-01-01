@@ -90,7 +90,7 @@ Moves across filesystems are done by copying, verifying the copy against a fresh
 Development
 -----------
 
-Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all; on Windows, ``sh`` such as Git Bash is expected on ``PATH``)::
+Tasks are run with `just <https://just.systems/>`_ (``just --list`` shows them all)::
 
     $ just test     # run the tests
     $ just lint     # rustfmt, clippy, rustdoc, and cargo-machete
@@ -101,4 +101,4 @@ Besides unit tests, ``tests/`` contains black box tests of the CLI, which build 
 The test of moving files across filesystems needs a second filesystem, which it finds at ``/dev/shm`` on Linux; elsewhere, set ``PHOTOGRAPHY_TEST_OTHER_FS`` to a directory on one (e.g. a RAM disk).
 
 To release, bump the version in ``Cargo.toml`` (versions look like ``YEAR.MONTH.N``, with no leading zeros), run ``cargo check`` so ``Cargo.lock`` is updated too, commit both, and push a matching ``v<version>`` tag.
-CI checks the tag matches, builds wheels for Linux, macOS and Windows, and publishes them to PyPI.
+CI checks the tag matches, builds wheels for Linux and macOS, and publishes them to PyPI.

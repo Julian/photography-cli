@@ -1,5 +1,8 @@
 //! A command line tool for importing to and managing a photography library.
 
+#[cfg(not(unix))]
+compile_error!("photography only supports Unix-like operating systems");
+
 mod exif;
 mod media;
 mod mover;

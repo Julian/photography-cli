@@ -197,7 +197,6 @@ fn copy_then_delete(
     fs::remove_file(source).map_err(MoveError::SourceNotRemoved)
 }
 
-#[cfg(unix)]
 fn is_unsupported_sync(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -231,35 +230,20 @@ fn sync_file(file: &File) -> io::Result<()> {
     }
 }
 
-cfg_select! {
-    unix => {
-        fn sync_directory(directory: &Path) -> io::Result<()> {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            match File::open(directory).and_then(|file| sync_file(&file)) {
-                Ok(()) => Ok(()),
-                Err(error) if is_unsupported_sync(&error) => {
-                    WARNED.call_once(|| {
-                        eprintln!(
-                            "warning: Couldn't sync directory {} ({error}); continuing without directory sync.",
-                            directory.display(),
-                        );
-                    });
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        }
-    }
-    _ => {
-        #[expect(
-            clippy::unnecessary_wraps,
-            reason = "matches the fallible unix implementation"
-        )]
-        const fn sync_directory(_: &Path) -> io::Result<()> {
-            // Directory entries can't be synced this way on Windows, but NTFS
-            // journals its metadata.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    match File::open(directory).and_then(|file| sync_file(&file)) {
+        Ok(()) => Ok(()),
+        Err(error) if is_unsupported_sync(&error) => {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "warning: Couldn't sync directory {} ({error}); continuing without directory sync.",
+                    directory.display(),
+                );
+            });
             Ok(())
         }
+        Err(error) => Err(error),
     }
 }
 
@@ -515,7 +499,6 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"abc");
     }
 
-    #[cfg(unix)]
     #[test]
     fn sync_failure_after_copy_keeps_source_and_reports_copy_not_synced() {
         let directory = tempfile::tempdir().unwrap();
@@ -532,7 +515,6 @@ mod tests {
         assert!(!lexists(&partial_path(&to)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn unsupported_sync_classification() {
         for error in [
