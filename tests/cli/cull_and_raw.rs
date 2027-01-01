@@ -1,11 +1,10 @@
 //! The `photography cull` and `photography raw` commands, run as black boxes.
 
-mod common;
-
 use std::path::Path;
 
-use common::{
-    Failure, PXL, State, Success, Tree, Workspace, junk, moved, photo, recently, stderr, stdout,
+use crate::common::{
+    self, Failure, PXL, State, Success, Tree, Workspace, files, junk, moved, photo, recently,
+    stderr, stdout,
 };
 
 #[test]

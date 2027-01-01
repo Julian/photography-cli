@@ -43,6 +43,8 @@ impl fmt::Display for Problem {
     }
 }
 
+impl std::error::Error for Problem {}
+
 /// What we'll do with a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -422,7 +424,10 @@ fn decide_dotfile(path: &Path, name: &str, root: &Path) -> Option<Effect> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper taking already-parsed file components and planning context"
+)]
 fn decide_pixel_duplicate(
     path: &Path,
     name: &str,

@@ -6,7 +6,7 @@
 //! against a fresh read of the source, make the copy durable, and only then
 //! delete the source.
 
-use std::fs::{self, File, FileTimes, OpenOptions};
+use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,10 +174,7 @@ fn copy_then_delete(
     stop: &AtomicBool,
 ) -> Result<(), MoveError> {
     let partial = partial_path(to);
-    let mut destination = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)?;
+    let mut destination = File::create_new(&partial)?;
     let copied = copy_verified(source, &mut destination, &partial, stop);
     drop(destination);
     let link_kind = match copied.and_then(|()| link_no_clobber(&partial, to)) {
@@ -218,45 +215,52 @@ fn is_unsupported_sync(error: &io::Error) -> bool {
 /// On Apple platforms, `File::sync_all` uses `F_FULLFSYNC`, which some
 /// filesystems (FAT, exFAT, SMB, some FUSE mounts) reject; fall back to plain
 /// `fsync(2)` in that case.
-#[cfg(target_vendor = "apple")]
 fn sync_file(file: &File) -> io::Result<()> {
-    match file.sync_all() {
-        Err(error) if is_unsupported_sync(&error) => {
-            rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(Into::into)
+    cfg_select! {
+        target_vendor = "apple" => {
+            match file.sync_all() {
+                Err(error) if is_unsupported_sync(&error) => {
+                    rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(Into::into)
+                }
+                result => result,
+            }
         }
-        result => result,
+        _ => {
+            file.sync_all()
+        }
     }
 }
 
-#[cfg(not(target_vendor = "apple"))]
-fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()
-}
-
-#[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    match File::open(directory).and_then(|file| sync_file(&file)) {
-        Ok(()) => Ok(()),
-        Err(error) if is_unsupported_sync(&error) => {
-            WARNED.call_once(|| {
-                eprintln!(
-                    "warning: Couldn't sync directory {} ({error}); continuing without directory sync.",
-                    directory.display(),
-                );
-            });
+cfg_select! {
+    unix => {
+        fn sync_directory(directory: &Path) -> io::Result<()> {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            match File::open(directory).and_then(|file| sync_file(&file)) {
+                Ok(()) => Ok(()),
+                Err(error) if is_unsupported_sync(&error) => {
+                    WARNED.call_once(|| {
+                        eprintln!(
+                            "warning: Couldn't sync directory {} ({error}); continuing without directory sync.",
+                            directory.display(),
+                        );
+                    });
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+    _ => {
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "matches the fallible unix implementation"
+        )]
+        const fn sync_directory(_: &Path) -> io::Result<()> {
+            // Directory entries can't be synced this way on Windows, but NTFS
+            // journals its metadata.
             Ok(())
         }
-        Err(error) => Err(error),
     }
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-fn sync_directory(_: &Path) -> io::Result<()> {
-    // Directory entries can't be synced this way on Windows, but NTFS
-    // journals its metadata.
-    Ok(())
 }
 
 /// Read a file in chunks, calling `on_chunk` for each and returning the total
@@ -380,6 +384,7 @@ fn copy_verified(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::time::{Duration, SystemTime};
 
     use super::*;
@@ -426,7 +431,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!source.exists());
+        assert!(!lexists(&source));
         assert_eq!(fs::read(&to).unwrap(), b"some photo");
         assert_eq!(fs::metadata(&to).unwrap().modified().unwrap(), mtime);
         assert!(!lexists(&partial_path(&to)));
@@ -442,10 +447,7 @@ mod tests {
 
         let error = copy_then_delete(&source, &to, &[], &AtomicBool::new(false)).unwrap_err();
 
-        let MoveError::NotMoved(error) = error else {
-            panic!("{error:?}")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_matches!(error, MoveError::NotMoved(error) if error.kind() == io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&source).unwrap(), b"new");
         assert_eq!(fs::read(&to).unwrap(), b"old");
         assert!(!lexists(&partial_path(&to)));
@@ -461,13 +463,10 @@ mod tests {
 
         let error = copy_then_delete(&source, &to, &[], &AtomicBool::new(false)).unwrap_err();
 
-        let MoveError::NotMoved(error) = error else {
-            panic!("{error:?}")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_matches!(error, MoveError::NotMoved(error) if error.kind() == io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&source).unwrap(), b"new");
         assert_eq!(fs::read(partial_path(&to)).unwrap(), b"stale");
-        assert!(!to.exists());
+        assert!(!lexists(&to));
     }
 
     #[test]
@@ -510,10 +509,7 @@ mod tests {
 
         let result = copy_then_delete(&source, &to, &[], &AtomicBool::new(true));
 
-        let Err(MoveError::NotMoved(error)) = result else {
-            panic!("{result:?}")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_matches!(result, Err(MoveError::NotMoved(error)) if error.kind() == io::ErrorKind::Interrupted);
         assert!(!lexists(&to));
         assert!(!lexists(&partial_path(&to)));
         assert_eq!(fs::read(&source).unwrap(), b"abc");
@@ -530,7 +526,7 @@ mod tests {
         let missing_dir = directory.path().join("does-not-exist");
         let result = copy_then_delete(&source, &to, &[missing_dir], &AtomicBool::new(false));
 
-        assert!(matches!(result, Err(MoveError::CopyNotSynced(_))));
+        assert_matches!(result, Err(MoveError::CopyNotSynced(_)));
         assert_eq!(fs::read(&source).unwrap(), b"abc");
         assert_eq!(fs::read(&to).unwrap(), b"abc");
         assert!(!lexists(&partial_path(&to)));
@@ -570,10 +566,7 @@ mod tests {
         let fail = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let error = remove_source_or_rollback(&source, &to, fail).unwrap_err();
 
-        let MoveError::NotMoved(error) = error else {
-            panic!("{error:?}")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_matches!(error, MoveError::NotMoved(error) if error.kind() == io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&source).unwrap(), b"photo");
         assert!(!lexists(&to));
     }
@@ -588,7 +581,7 @@ mod tests {
         let fail = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let error = remove_source_or_rollback(&source, &missing_to, fail).unwrap_err();
 
-        assert!(matches!(error, MoveError::SourceNotRemoved(_)));
+        assert_matches!(error, MoveError::SourceNotRemoved(_));
         assert_eq!(fs::read(&source).unwrap(), b"photo");
     }
 
@@ -602,10 +595,7 @@ mod tests {
 
         let error = move_file(&source, &to).unwrap_err();
 
-        let MoveError::NotMoved(error) = error else {
-            panic!("{error:?}")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_matches!(error, MoveError::NotMoved(error) if error.kind() == io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&source).unwrap(), b"new");
         assert_eq!(fs::read(&to).unwrap(), b"old");
     }

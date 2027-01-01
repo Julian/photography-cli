@@ -8,6 +8,7 @@ mod plan;
 mod when;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -115,7 +116,7 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
                     resolved = resolved.canonicalize()?;
                 }
                 resolved.pop();
-                missing = !resolved.exists();
+                missing = !fs::exists(&resolved)?;
             }
             Component::Normal(name) => {
                 resolved.push(name);
@@ -148,16 +149,21 @@ fn require_existing(path: &Path, what: &str, expect_dir: bool) -> PathBuf {
             "Invalid value for '{what}': path must not be empty."
         ));
     }
-    if !path.exists() {
-        usage_error(format!(
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => usage_error(format!(
             "Invalid value for '{what}': {} does not exist.",
-            path.display()
-        ));
-    }
+            path.display(),
+        )),
+        Err(error) => usage_error(format!(
+            "Invalid value for '{what}': couldn't inspect {}: {error}",
+            path.display(),
+        )),
+    };
     let ok = if expect_dir {
-        path.is_dir()
+        metadata.is_dir()
     } else {
-        path.is_file()
+        metadata.is_file()
     };
     if !ok {
         let expected = if expect_dir { "directory" } else { "file" };

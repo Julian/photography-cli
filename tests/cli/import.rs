@@ -1,15 +1,13 @@
 //! The `photography import` command, run as a black box.
 
-mod common;
-
 use std::fs;
 use std::path::Path;
 
 use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp, civil};
 
-use common::{
-    Failure, PXL, State, Success, Tree, Workspace, junk, junk_with_mtime, moved, mtime, photo,
+use crate::common::{
+    self, Failure, PXL, State, Success, Tree, Workspace, files, junk, moved, mtime, photo,
     recently, run_in, stderr, stdout, tree, utc, video,
 };
 
@@ -910,7 +908,7 @@ fn library_must_exist() {
     photo().jpeg(ws.new_file(format!("{PXL}.jpg")));
     fs::remove_dir(ws.library()).unwrap();
     ws.assert_import_refuses("does not exist");
-    assert!(!ws.library().exists());
+    assert!(!fs::exists(ws.library()).unwrap());
 }
 
 #[test]
@@ -1102,7 +1100,7 @@ fn imports_across_filesystems() {
     let when = utc(2024, 1, 1, 20, 9, 10);
     let name = format!("{PXL}.jpg");
     photo().mtime(when).jpeg(ws.new_file(&name));
-    junk_with_mtime(ws.new_file("sub/.DS_Store"), when);
+    common::junk_with_mtime(ws.new_file("sub/.DS_Store"), when);
     let before = ws.snapshot();
 
     ws.import(Success);

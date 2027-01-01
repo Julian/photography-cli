@@ -217,7 +217,7 @@ impl<R: Read + Seek> Tiff<'_, R> {
         if entry.count > MAX_ASCII {
             return Err(invalid(format!("implausibly long value for tag {tag:#x}")));
         }
-        let bytes = if entry.count <= 4 {
+        let mut bytes = if entry.count <= 4 {
             entry.value[..entry.count as usize].to_vec()
         } else {
             self.reader
@@ -226,11 +226,10 @@ impl<R: Read + Seek> Tiff<'_, R> {
             self.reader.read_exact(&mut bytes)?;
             bytes
         };
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(bytes.len());
-        Ok(Some(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+        if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+            bytes.truncate(end);
+        }
+        Ok(Some(String::from_utf8_lossy_owned(bytes)))
     }
 }
 

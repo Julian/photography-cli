@@ -3,8 +3,6 @@
 //! These write tiny, but real, JPEG, DNG and MP4 files to run it on, and
 //! deliberately don't use any of the implementation's code.
 
-#![allow(dead_code)] // not every test file uses every helper
-
 use std::collections::BTreeMap;
 use std::fs::{self, FileTimes};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -243,7 +241,11 @@ impl Photo {
         exif
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "GPS coordinates are valid finite degrees"
+    )]
     fn gps_ifd(&self) -> Ifd {
         let mut gps = Ifd::new();
         let Some((latitude, longitude)) = self.gps else {
@@ -450,11 +452,12 @@ impl Video {
 /// Write a file with unique (non-media) contents.
 pub fn junk(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
-    let name = path.file_name().unwrap().to_string_lossy();
+    let name = path.file_name().unwrap().display();
     write(path, format!("{name}: {}\n", unique()).as_bytes(), None)
 }
 
 /// Write some junk with the given mtime.
+#[cfg(unix)]
 pub fn junk_with_mtime(path: impl AsRef<Path>, mtime: Timestamp) -> PathBuf {
     let path = junk(path);
     set_mtime(&path, mtime);
@@ -541,15 +544,18 @@ pub fn contents(path: &Path) -> String {
 }
 
 /// Build a `Tree` literal.
-#[macro_export]
 macro_rules! files {
-    ($($path:expr => $contents:expr),* $(,)?) => {{
-        #[allow(unused_mut)]
-        let mut tree = $crate::common::Tree::new();
-        $(tree.insert(::std::string::String::from($path), $contents);)*
+    () => {
+        crate::common::Tree::new()
+    };
+    ($($path:expr => $contents:expr),+ $(,)?) => {{
+        let mut tree = crate::common::Tree::new();
+        $(tree.insert(::std::string::String::from($path), $contents);)+
         tree
     }};
 }
+
+pub(crate) use files;
 
 /// The state of everything in a workspace.
 #[derive(Debug, PartialEq, Eq)]

@@ -165,7 +165,10 @@ fn parse_filename(ymd: &str, time_and_rest: &str, now: Timestamp) -> Option<When
         return None;
     }
     let date = civil::Date::strptime("%Y%m%d", ymd).ok()?;
-    let time = time_and_rest.split(['.', '_']).next().unwrap_or_default();
+    let time = time_and_rest
+        .split(['.', '_', '-'])
+        .next()
+        .unwrap_or_default();
     let time = ((6..=12).contains(&time.len()) && time.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| civil::Time::strptime("%H%M%S", &time[..6]).ok())
         .flatten()
@@ -194,13 +197,9 @@ pub fn select(
     // we copied the files from whatever broken filesystem they came from.
     let from_mtime = plausible(mtime, now - MTIME_TRUST_WINDOW);
 
-    let mut from_path = None;
-    let normalized = stem.replace('-', "_");
-    let parts: Vec<&str> = normalized.splitn(3, '_').collect();
-    match parts.as_slice() {
-        [prefix, ymd, rest] if matches!(*prefix, "PXL" | "IMG" | "VID") => {
-            from_path = parse_filename(ymd, rest, now);
-        }
+    let mut parts = stem.splitn(3, ['-', '_']);
+    let from_path = match (parts.next(), parts.next(), parts.next()) {
+        (Some("PXL" | "IMG" | "VID"), Some(ymd), Some(rest)) => parse_filename(ymd, rest, now),
         _ if stem.starts_with(|c: char| c.is_ascii_digit())
             || uuid::Uuid::try_parse(stem).is_ok() =>
         {
@@ -208,8 +207,8 @@ pub fn select(
         }
         // Some naming scheme we don't (yet?) know how to parse, e.g.
         // DSC_1234.JPG, so rely on the other dates we've got.
-        _ => {}
-    }
+        _ => None,
+    };
 
     let from_metadata = plausible(metadata, now);
 
@@ -252,6 +251,8 @@ pub fn select(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn at_hms(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> When {
@@ -334,9 +335,9 @@ mod tests {
         let offset = b"-05:00";
         let iso = b"2024-01-08T22:00:00.123-0500";
         for _ in 0..20_000 {
-            let date = String::from_utf8_lossy(&rng.mutate(date)).into_owned();
-            let offset = String::from_utf8_lossy(&rng.mutate(offset)).into_owned();
-            let iso = String::from_utf8_lossy(&rng.mutate(iso)).into_owned();
+            let date = String::from_utf8_lossy_owned(rng.mutate(date));
+            let offset = String::from_utf8_lossy_owned(rng.mutate(offset));
+            let iso = String::from_utf8_lossy_owned(rng.mutate(iso));
             let _ = parse_exif(&date, Some(&offset));
             let _ = parse_iso8601(&iso);
         }
@@ -385,7 +386,7 @@ mod tests {
             Ok(at(2024, 1, 1, 12)),
         );
         // Metadata earlier than the path by more than a day disagrees.
-        assert!(matches!(
+        assert_matches!(
             select(
                 "PXL_20240301_120000000",
                 Some(at(2024, 1, 1, 12)),
@@ -393,7 +394,7 @@ mod tests {
                 now,
             ),
             Err(Some(_)),
-        ));
+        );
         // Close enough uses the earliest.
         assert_eq!(
             select(
