@@ -1,0 +1,12 @@
+rules:
+  forbidden-uses:
+    config:
+      allow:
+        # GitHub Actions
+        - actions/*
+        - astral-sh/setup-uv
+        - PyO3/maturin-action
+        - pypa/gh-action-pypi-publish
+        # pre-commit
+        - pre-commit/pre-commit-hooks
+        - zizmorcore/zizmor-pre-commit

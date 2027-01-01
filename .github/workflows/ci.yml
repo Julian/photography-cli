@@ -46,7 +46,7 @@ jobs:
       - name: Lint
         run: uvx --from rust-just just lint
       - name: Audit workflows
-        run: uvx zizmor --persona=pedantic .github/workflows
+        run: uvx zizmor --persona=pedantic .
 
   deny:
     name: Audit dependencies
