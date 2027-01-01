@@ -33,11 +33,20 @@ jobs:
         with:
           enable-cache: false
       - name: Install cargo-machete
-        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
-        with:
-          tool: cargo-machete
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tmp=$(mktemp -d)
+          gh release download --repo bnjbvr/cargo-machete \
+            --pattern 'cargo-machete-*-x86_64-unknown-linux-musl.tar.gz' \
+            --output "$tmp/archive.tar.gz"
+          tar -xzf "$tmp/archive.tar.gz" -C "$tmp"
+          bin=$(find "$tmp" -type f -name cargo-machete -print -quit)
+          install -Dm 0755 "$bin" "$HOME/.cargo/bin/cargo-machete"
       - name: Lint
         run: uvx --from rust-just just lint
+      - name: Audit workflows
+        run: uvx zizmor --persona=pedantic .github/workflows
 
   deny:
     name: Audit dependencies
@@ -49,9 +58,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-deny
-        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
-        with:
-          tool: cargo-deny
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tmp=$(mktemp -d)
+          gh release download --repo EmbarkStudios/cargo-deny \
+            --pattern 'cargo-deny-*-x86_64-unknown-linux-musl.tar.gz' \
+            --output "$tmp/archive.tar.gz"
+          tar -xzf "$tmp/archive.tar.gz" -C "$tmp"
+          bin=$(find "$tmp" -type f -name cargo-deny -print -quit)
+          install -Dm 0755 "$bin" "$HOME/.cargo/bin/cargo-deny"
       - name: Check advisories, licenses, bans, and sources
         run: cargo deny check
 
@@ -93,7 +109,7 @@ jobs:
       - id: msrv
         name: Install the MSRV
         run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
           rustup toolchain install "$msrv" --profile minimal
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - name: Check
@@ -117,7 +133,7 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           if [ "v$version" != "$REF_NAME" ]; then
             echo "::error::Tag $REF_NAME doesn't match the Cargo.toml version ($version)."
             exit 1

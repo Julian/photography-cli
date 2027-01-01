@@ -1,4 +1,5 @@
 # List the available recipes.
+[private]
 default:
     @just --list
 
@@ -33,4 +34,4 @@ build:
 
 # Check the code builds with the minimum supported Rust version.
 msrv:
-    cargo +$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml) check --locked --all-targets
+    cargo +"$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')" check --locked --all-targets
